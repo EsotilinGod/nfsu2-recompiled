@@ -357,6 +357,13 @@ extern "C" JNIEXPORT void JNICALL Java_com_nfsu2_androidevolved_GameActivity_nat
 extern "C" JNIEXPORT void JNICALL Java_com_nfsu2_androidevolved_GameActivity_nativeCpuTextures(JNIEnv*,jclass,jboolean enabled){
     compatCpuTextures=enabled==JNI_TRUE;setD3D9Compatibility(compatCpuTextures,compatBackBuffers);
 }
+extern "C" JNIEXPORT jlong JNICALL Java_com_nfsu2_androidevolved_GameActivity_nativeFrameStats(JNIEnv*,jclass){
+    return static_cast<jlong>(guestFrameStats());
+}
+extern "C" JNIEXPORT void JNICALL Java_com_nfsu2_androidevolved_GameActivity_nativeDxvkHud(JNIEnv*,jclass,jboolean enabled){
+    if(enabled==JNI_TRUE)setenv("DXVK_HUD","devinfo,fps,frametimes,gpuload,drawcalls,memory,compiler",1);
+    else unsetenv("DXVK_HUD");
+}
 // A driver imported in the launcher replaces the system one for DXVK. The bootstrap
 // renderer, which links the system loader, is then skipped so one process never
 // drives the GPU through two Vulkan drivers.

@@ -72,13 +72,15 @@ final class GpuAdvice {
             int model = Integer.parseInt(adreno.group(1));
             return model >= 610 && model < 800 ? Family.ADRENO_TURNIP : Family.ADRENO_SYSTEM;
         }
-        Matcher mali = Pattern.compile("mali-g([0-9]+)").matcher(gpu);
+        Matcher mali = Pattern.compile("(?:mali|immortalis)[^a-z0-9]*g([0-9]+)").matcher(gpu);
         if (mali.find()) {
             int model = Integer.parseInt(mali.group(1));
-            // Valhall and newer: G57, G68, G77, G78 and every G3xx-G9xx. Bifrost: G31-G52, G71, G72, G76.
-            boolean valhall = model == 57 || model == 68 || model == 77 || model == 78 || model >= 300;
+            // Valhall and 5th Gen: G57, G68, G77, G78, G3xx-G9xx (incl. G615/G715/G720/G925) and G1/G2 (<= 10).
+            // Bifrost: G31-G52, G71, G72, G76.
+            boolean valhall = model <= 10 || model == 57 || model == 68 || model == 77 || model == 78 || model >= 300;
             return valhall ? Family.MALI_VALHALL : Family.MALI_OLDER;
         }
+        if (gpu.contains("immortalis")) return Family.MALI_VALHALL;
         if (gpu.contains("mali")) return Family.MALI_OLDER;
         if (gpu.contains("powervr") || gpu.contains("img ") || gpu.contains("bxm") || gpu.contains("ge83")) return Family.POWERVR;
         if (gpu.contains("xclipse")) return Family.XCLIPSE;
@@ -93,7 +95,7 @@ final class GpuAdvice {
             case ADRENO_SYSTEM:
                 return "Recomendado: el driver del sistema. Turnip para esta Adreno es experimental.";
             case MALI_VALHALL:
-                return "Recomendado para tu GPU Mali: PanVK (Mesa) si el driver del sistema va lento o con errores gráficos. Turnip no sirve para Mali.";
+                return "Recomendado para tu GPU Mali: PanVK para Android nativo (mali_kbase, en .zip, .adpkg, .wcp o .so) si el driver del sistema va lento o con errores gráficos. Turnip es exclusivo de Snapdragon/Adreno.";
             case MALI_OLDER:
                 return "Recomendado: el driver del sistema. PanVK en Mali-G52/G72/G76 o más antiguas es experimental, y Turnip no sirve para Mali.";
             case POWERVR:

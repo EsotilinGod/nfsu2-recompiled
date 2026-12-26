@@ -20,8 +20,8 @@ final class GameOptions {
         }
     }
 
-    static final String RESOLUTION = "resolution", FPS = "fps", WIDESCREEN = "widescreen", LATENCY = "latency",
-            TEXTURES = "textures", MINIMAP = "minimap", LANGUAGE = "language", MODS = "mods";
+    static final String RESOLUTION = "resolution", FPS = "fps", FPS_HUD = "fps_hud", WIDESCREEN = "widescreen",
+            LATENCY = "latency", TEXTURES = "textures", MINIMAP = "minimap", LANGUAGE = "language", MODS = "mods";
 
     static final Option[] ALL = {
             new Option(RESOLUTION, "Resolución interna", "75",
@@ -31,6 +31,10 @@ final class GameOptions {
             new Option(FPS, "Límite de FPS", "120",
                     new String[] {"30", "60", "90", "120", "0"},
                     new String[] {"30 FPS · ahorra batería", "60 FPS", "90 FPS", "120 FPS", "Sin límite"}),
+            new Option(FPS_HUD, "Contador de FPS", "off",
+                    new String[] {"off", "fps", "detailed", "dxvk"},
+                    new String[] {"Desactivado", "Solo FPS", "FPS y tiempo de fotograma (ms)",
+                            "HUD completo (DXVK · GPU y Vulkan)"}),
             new Option(WIDESCREEN, "Pantalla panorámica", "on",
                     new String[] {"on", "off"},
                     new String[] {"HUD y cámara corregidos", "Original 4:3 estirado"}),

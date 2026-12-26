@@ -1,0 +1,119 @@
+name: Android Checks & APK Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      speed2_exe_url:
+        description: "Direct download URL to your SPEED2.EXE (or configure SPEED2_EXE_URL secret)"
+        required: false
+        type: string
+      server_dll_url:
+        description: "Optional direct download URL to server.dll (for LAN hosting)"
+        required: false
+        type: string
+      nfs_abi:
+        description: "Target Android ABI (arm64-v8a or armeabi-v7a)"
+        required: false
+        default: "arm64-v8a"
+        type: choice
+        options:
+          - arm64-v8a
+          - armeabi-v7a
+
+jobs:
+  verify:
+    name: C++ & Android Java Verification
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Run C++ runtime unit tests
+        run: |
+          clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Wno-missing-field-initializers tests/frame_pacer.cpp -o /tmp/frame_pacer_test
+          /tmp/frame_pacer_test
+          clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Wno-missing-field-initializers tests/fps_counter.cpp -o /tmp/fps_counter_test
+          /tmp/fps_counter_test
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Compile Android Java sources against SDK 35
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" >/dev/null
+          mkdir -p /tmp/gen/com/nfsu2/androidevolved /tmp/classes
+          cat > /tmp/gen/com/nfsu2/androidevolved/R.java << 'EOF'
+          package com.nfsu2.androidevolved;
+          public final class R { public static final class drawable { public static final int icono = 0x7f010000; } }
+          EOF
+          LAMBDA=$(find "$ANDROID_HOME/build-tools" -name "core-lambda-stubs.jar" | head -n 1)
+          javac -encoding UTF-8 --release 11 \
+            -classpath "$ANDROID_HOME/platforms/android-35/android.jar:${LAMBDA}" \
+            -d /tmp/classes \
+            /tmp/gen/com/nfsu2/androidevolved/R.java \
+            android/app/src/main/java/com/nfsu2/androidevolved/*.java
+
+  build-apk:
+    name: Build Android APK
+    needs: verify
+    if: ${{ github.event_name == 'workflow_dispatch' && (inputs.speed2_exe_url != '' || env.HAS_SPEED2_SECRET == 'true') }}
+    runs-on: ubuntu-latest
+    env:
+      HAS_SPEED2_SECRET: ${{ secrets.SPEED2_EXE_URL != '' && 'true' || 'false' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install lift & shader dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-capstone python3-pefile glslang-tools spirv-tools
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;28.2.13676358" \
+            "cmake;3.30.5" >/dev/null
+
+      - name: Fetch user SPEED2.EXE
+        env:
+          EXE_URL: ${{ inputs.speed2_exe_url != '' && inputs.speed2_exe_url || secrets.SPEED2_EXE_URL }}
+          DLL_URL: ${{ inputs.server_dll_url != '' && inputs.server_dll_url || secrets.SERVER_DLL_URL }}
+        run: |
+          mkdir -p /tmp/game_bins
+          curl -fL "$EXE_URL" -o /tmp/game_bins/SPEED2.EXE
+          if [ -n "$DLL_URL" ]; then
+            curl -fL "$DLL_URL" -o /tmp/game_bins/server.dll
+          fi
+
+      - name: Lift game C and compile APK
+        run: |
+          chmod +x scripts/build_android_apk.sh
+          if [ "${{ inputs.nfs_abi }}" = "armeabi-v7a" ]; then
+            export ORG_GRADLE_PROJECT_nfsAbi="armeabi-v7a"
+          fi
+          if [ -f /tmp/game_bins/server.dll ]; then
+            bash scripts/build_android_apk.sh /tmp/game_bins/SPEED2.EXE /tmp/game_bins/server.dll
+          else
+            bash scripts/build_android_apk.sh /tmp/game_bins/SPEED2.EXE
+          fi
+
+      - name: Upload compiled APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NFSU2-AndroidEvolved-${{ inputs.nfs_abi || 'arm64-v8a' }}
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 30

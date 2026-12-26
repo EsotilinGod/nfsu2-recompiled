@@ -17,3 +17,6 @@ android {
     // adrenotools opens its namespace hook libraries by path from nativeLibraryDir.
     packaging { jniLibs { useLegacyPackaging true } }
 }
+dependencies {
+    implementation 'org.tukaani:xz:1.9'
+}

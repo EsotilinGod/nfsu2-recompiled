@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 #include <string>
 #include <vector>
 // Maps the owner's PE data, binds imports, tests lifted code and attempts CRT
@@ -29,3 +30,5 @@ void typeGuestText(const std::vector<uint32_t>& characters);
 void setGuestLanguage(const char* language);
 void setGuestResolution(unsigned width,unsigned height);
 void setGuestFrameLimit(unsigned framesPerSecond);
+/** Packed (fpsTenths << 32) | msTenths of presented D3D9 frames; 0 before presentation begins. */
+uint64_t guestFrameStats();

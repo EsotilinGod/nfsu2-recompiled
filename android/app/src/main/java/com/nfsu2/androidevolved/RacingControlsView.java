@@ -36,6 +36,10 @@ final class RacingControlsView extends View {
     private final Runnable textInput;
     private final Runnable configureTilt;
     private final Runnable configureFrameLimit;
+    private final Runnable configureFpsHud;
+    private String fpsHudMode = "off";
+    private int fpsTenths = -1, frameMsTenths = 0;
+    private final RectF fpsBadge = new RectF();
     private String style;
     private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint line = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -66,14 +70,35 @@ final class RacingControlsView extends View {
             area = new RectF(x, y, x+w, y+h); original=new RectF(area); this.shape=shape; this.icon=icon; this.scan=scan; this.color=color;
         }
     }
-    RacingControlsView(Context context, Keys keys, Runnable textInput, Runnable configureTilt, Runnable configureFrameLimit) {
+    RacingControlsView(Context context, Keys keys, Runnable textInput, Runnable configureTilt, Runnable configureFrameLimit, Runnable configureFpsHud) {
         super(context); this.keys=keys; this.textInput=textInput;
         layouts=context.getSharedPreferences("touch_layouts_v1",Context.MODE_PRIVATE);
-        style=layouts.getString("style","classic");this.configureTilt=configureTilt;this.configureFrameLimit=configureFrameLimit;
+        style=layouts.getString("style","classic");this.configureTilt=configureTilt;this.configureFrameLimit=configureFrameLimit;this.configureFpsHud=configureFpsHud;
         setContentDescription("Controles del juego");
         setHapticFeedbackEnabled(true);
         line.setStyle(Paint.Style.STROKE);line.setStrokeCap(Paint.Cap.ROUND);line.setStrokeJoin(Paint.Join.ROUND);
         text.setTextAlign(Paint.Align.CENTER);text.setTypeface(Typeface.create("sans-serif-condensed",Typeface.BOLD));
+    }
+    String fpsHudMode() { return fpsHudMode; }
+    void setFpsHudMode(String mode) {
+        String next = ("fps".equals(mode) || "detailed".equals(mode)) ? mode : "off";
+        if (next.equals(fpsHudMode)) return;
+        fpsHudMode = next;
+        if ("off".equals(next)) { fpsTenths = -1; frameMsTenths = 0; }
+        invalidate();
+    }
+    void setFrameStats(long packed) {
+        if (packed == 0L) {
+            if (fpsTenths != -1) { fpsTenths = -1; frameMsTenths = 0; invalidate(); }
+            return;
+        }
+        int nextFps = (int) (packed >>> 32);
+        int nextMs = (int) (packed & 0xFFFFFFFFL);
+        boolean changed = Math.round(nextFps / 10f) != Math.round(fpsTenths / 10f) || fpsTenths < 0
+                || ("detailed".equals(fpsHudMode) && nextMs != frameMsTenths);
+        fpsTenths = nextFps;
+        frameMsTenths = nextMs;
+        if (changed) invalidate();
     }
     private void add(float x, float y, float size, String icon, int scan) {add(x,y,size,size,ROUND,icon,scan,0);}
     private void add(float x, float y, float w, float h, int shape, String icon, int scan, int color) {
@@ -162,6 +187,11 @@ final class RacingControlsView extends View {
 
     @Override protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
+        if(!editing && !"off".equals(fpsHudMode) && fpsTenths >= 0 && scale > 0) {
+            canvas.save(); canvas.scale(scale,scale);
+            drawFpsHud(canvas);
+            canvas.restore();
+        }
         if(hiddenByGamepad&&!editing)return;
         canvas.save(); canvas.scale(scale,scale);
         if(editing)canvas.drawColor(0x55000000);
@@ -176,6 +206,31 @@ final class RacingControlsView extends View {
             drawToolbarButton(canvas,new RectF(w/2-65,70,w/2+65,106),"OPCIONES");
         }
         canvas.restore();
+    }
+    private void drawFpsHud(Canvas canvas) {
+        int fpsRounded = Math.round(fpsTenths / 10f);
+        String label = "detailed".equals(fpsHudMode)
+                ? String.format(java.util.Locale.US, "%d FPS · %.1f ms", fpsRounded, frameMsTenths / 10f)
+                : (fpsRounded + " FPS");
+        int indicator = fpsTenths >= 450 ? 0xFF8EE03A : fpsTenths >= 250 ? 0xFFFFC857 : 0xFFFF6B6B;
+        text.setTextSize(13.5f);
+        float textWidth = text.measureText(label);
+        float padH = 11f, dotGap = 11f;
+        float badgeW = textWidth + padH * 2f + dotGap;
+        float badgeH = 24f;
+        float cx = (getWidth() / scale) * 0.5f;
+        float top = 10f;
+        fpsBadge.set(cx - badgeW * 0.5f, top, cx + badgeW * 0.5f, top + badgeH);
+        fill.setColor(0xBF0A1014);
+        canvas.drawRoundRect(fpsBadge, 12f, 12f, fill);
+        line.setStrokeWidth(1.2f);
+        line.setColor((indicator & 0x00FFFFFF) | 0x88000000);
+        canvas.drawRoundRect(fpsBadge, 12f, 12f, line);
+        fill.setColor(indicator);
+        canvas.drawCircle(fpsBadge.left + padH + 2.5f, fpsBadge.centerY(), 3.2f, fill);
+        text.setColor(0xF5FFFFFF);
+        float textCenterX = fpsBadge.left + padH + dotGap + textWidth * 0.5f;
+        canvas.drawText(label, textCenterX, fpsBadge.centerY() - (text.ascent() + text.descent()) * 0.5f, text);
     }
     private void drawControl(Canvas canvas,Control c) {
         boolean on=c.held>0, picked=editing&&c==selected;
@@ -339,9 +394,10 @@ final class RacingControlsView extends View {
     }
     private void showOptions() {
         new AlertDialog.Builder(getContext()).setTitle("Opciones de controles")
-                .setItems(new String[]{"Estilo: clásico / Xbox / PlayStation","Conducción por inclinación","Límite de FPS","Guardar layout con nombre","Cargar layout personalizado"},(dialog,which)->{
+                .setItems(new String[]{"Estilo: clásico / Xbox / PlayStation","Conducción por inclinación","Límite de FPS","Contador de FPS","Guardar layout con nombre","Cargar layout personalizado"},(dialog,which)->{
                     if(which==0)chooseStyle();else if(which==1)configureTilt.run();
-                    else if(which==2)configureFrameLimit.run();else if(which==3)saveNamedLayout();else loadNamedLayout();
+                    else if(which==2)configureFrameLimit.run();else if(which==3)configureFpsHud.run();
+                    else if(which==4)saveNamedLayout();else loadNamedLayout();
                 }).setNegativeButton("Cerrar",null).show();
     }
     private void chooseStyle() {

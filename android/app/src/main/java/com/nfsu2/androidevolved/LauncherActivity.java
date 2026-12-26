@@ -345,7 +345,7 @@ public final class LauncherActivity extends Activity {
                     if (which > 0 && GpuAdvice.mismatched(GpuAdvice.family(renderer), drivers.get(which - 1).name))
                         message("Driver Vulkan", String.format(java.util.Locale.ROOT, "Este driver no es para tu GPU (%s): el juego probablemente no arrancará. Elige el driver del sistema o uno hecho para tu GPU.", renderer));
                 })
-                .setPositiveButton("Importar ZIP", (dialog, which) -> startActivityForResult(
+                .setPositiveButton("Importar driver", (dialog, which) -> startActivityForResult(
                         new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE),
                         REQUEST_DRIVER_ZIP))
                 .setNeutralButton("Eliminar seleccionado", (dialog, which) -> {
@@ -395,14 +395,16 @@ public final class LauncherActivity extends Activity {
             showDriverReport(resultCode == RESULT_OK && data != null ? data.getStringExtra("gpu_report")
                     : "{\"probeError\":\"La prueba se cerró o fue cancelada.\",\"driverLoadFailed\":true}");
         } else if (requestCode == REQUEST_DRIVER_ZIP && resultCode == RESULT_OK && data != null && data.getData() != null) {
-            Uri zip = data.getData();
+            Uri pkg = data.getData();
             status.setText("Importando driver Vulkan…");
             worker.execute(() -> {
                 try {
-                    GpuDrivers.Driver driver = GpuDrivers.importZip(this, zip);
+                    GpuDrivers.Driver driver = GpuDrivers.importPackage(this, pkg);
                     main.post(() -> {
                         GpuDrivers.select(this, driver.id); refresh();
-                        status.setText("Driver importado: " + driver.name + ". Usa Probar driver para comprobarlo.");
+                        String apiNote = driver.minApi > Build.VERSION.SDK_INT
+                                ? " (el paquete declara Android API " + driver.minApi + ")" : "";
+                        status.setText("Driver importado: " + driver.name + apiNote + ". Usa Probar driver para comprobarlo.");
                     });
                 } catch (Exception error) {
                     main.post(() -> { refresh(); message("Driver Vulkan", "No se pudo importar el driver: " + error.getMessage()); });
@@ -574,6 +576,7 @@ public final class LauncherActivity extends Activity {
                 .putExtra("language", GameOptions.language(this))
                 .putExtra("renderWidth", size[0]).putExtra("renderHeight", size[1])
                 .putExtra("frameCap", Integer.parseInt(GameOptions.get(this, GameOptions.FPS)))
+                .putExtra("fpsHud", GameOptions.get(this, GameOptions.FPS_HUD))
                 .putExtra("widescreen", GameOptions.get(this, GameOptions.WIDESCREEN).equals("on"))
                 .putExtra("mods", GameOptions.get(this, GameOptions.MODS).equals("on"))
                 .putExtra("minimapTop", GameOptions.get(this, GameOptions.MINIMAP).equals("top"))

@@ -13,6 +13,7 @@
 #include "guest_heap.h"
 #include "runtime_log.h"
 #include "frame_pacer.h"
+#include "fps_counter.h"
 #if defined(__ANDROID__) || defined(NFS_D3D9_BACKEND)
 #include "d3d9_bridge.h"
 #include "nfs_widescreen.h"
@@ -147,6 +148,7 @@ struct WaitScope {
     ~WaitScope(){currentTrace().wait=nullptr;}
 };
 std::atomic<int64_t> lastPresentMs{0};
+FpsCounter fpsCounter;
 int64_t steadyMs(){return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();}
 void startStallWatch(){
     static std::once_flag started;
@@ -351,6 +353,7 @@ void d3dDispatch(){
         if(deadline>now)yieldGuestMachine(0,deadline);
         else if(machine.hasWaiters()){auto before=std::chrono::steady_clock::now();yieldGuestMachine();++renderYields;renderWait+=std::chrono::steady_clock::now()-before;}
         frameBegan=std::chrono::steady_clock::now();
+        fpsCounter.onPresent(frameBegan);
         static unsigned frames=0;static auto since=std::chrono::steady_clock::now();
         if(++frames==120){serviceGuestSound();auto now=std::chrono::steady_clock::now();double seconds=std::chrono::duration<double>(now-since).count();
             NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Guest D3D9 presentation %.1f FPS over %.2f seconds; bridge ~%.2f ms/frame (present %.2f), %.0f calls/frame",
@@ -969,3 +972,4 @@ void setGuestLanguage(const char* language){
         if(language&&std::strcmp(known,language)==0){guestLanguage=known;NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Selected guest language: %s",known);return;}
     guestLanguage="Spanish";
 }
+uint64_t guestFrameStats(){return fpsCounter.snapshot(FpsCounter::Clock::now());}

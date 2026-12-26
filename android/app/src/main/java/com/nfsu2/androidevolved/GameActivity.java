@@ -136,6 +136,7 @@ public final class GameActivity extends NativeActivity {
             touchControls.setGameMode(nativeDrivingControls());
             // Playing on with the pad after a touch revealed the controls hides them again.
             if(nativeGamepadUsed())touchControls.gamepadUsed();
+            if(!"off".equals(touchControls.fpsHudMode()))touchControls.setFrameStats(nativeFrameStats());
             if("server.dll".equals(nativeTakeNotice()))showNotice("Carrera LAN","Tu server.dll no es la versión con la que se preparó esta app, así que este teléfono no puede crear una carrera LAN. Sí puedes unirte a una que cree otro jugador. Para crearla, copia en la carpeta nfsu2 el server.dll de la misma instalación de PC de donde sacaste el ejecutable del juego.");
             touchControls.postDelayed(this,250);
         }
@@ -149,6 +150,8 @@ public final class GameActivity extends NativeActivity {
     private static native void nativeLanguage(String language);
     private static native void nativeResolution(int width, int height);
     private static native void nativeFrameLimit(int framesPerSecond);
+    private static native long nativeFrameStats();
+    private static native void nativeDxvkHud(boolean enabled);
     private static native void nativeWidescreen(boolean enabled);
     private static native void nativeMods(boolean enabled);
     private static native void nativeOnlineServer(String host);
@@ -158,6 +161,12 @@ public final class GameActivity extends NativeActivity {
     private static native void nativeBackBuffers(int count);
     private static native void nativeCpuTextures(boolean enabled);
     private static native void nativeGpuDriver(String hooks, String temp, String directory, String library);
+    private String fpsHudMode = "off";
+    private boolean dxvkHudBooted;
+    private String effectiveFpsOverlayMode() {
+        if ("dxvk".equals(fpsHudMode)) return dxvkHudBooted ? "off" : "detailed";
+        return ("fps".equals(fpsHudMode) || "detailed".equals(fpsHudMode)) ? fpsHudMode : "off";
+    }
     private void showFrameLimitOptions() {
         GameOptions.Option option=GameOptions.find(GameOptions.FPS);
         String saved=GameOptions.get(this,GameOptions.FPS);int selected=0;
@@ -166,6 +175,26 @@ public final class GameActivity extends NativeActivity {
                 .setSingleChoiceItems(option.labels,selected,(dialog,which)->{
                     GameOptions.set(this,GameOptions.FPS,option.values[which]);
                     nativeFrameLimit(Integer.parseInt(option.values[which]));dialog.dismiss();
+                }).setNegativeButton("Cancelar",null).show();
+    }
+    private void showFpsHudOptions() {
+        GameOptions.Option option=GameOptions.find(GameOptions.FPS_HUD);
+        int selected=0;
+        for(int i=0;i<option.values.length;i++)if(option.values[i].equals(fpsHudMode))selected=i;
+        new AlertDialog.Builder(this).setTitle(option.title)
+                .setSingleChoiceItems(option.labels,selected,(dialog,which)->{
+                    String chosen=option.values[which];
+                    GameOptions.set(this,GameOptions.FPS_HUD,chosen);
+                    fpsHudMode=chosen;
+                    if(touchControls!=null){
+                        touchControls.setFpsHudMode(effectiveFpsOverlayMode());
+                        if(!"off".equals(touchControls.fpsHudMode()))touchControls.setFrameStats(nativeFrameStats());
+                    }
+                    if("dxvk".equals(chosen)&&!dxvkHudBooted)
+                        Toast.makeText(this,"El HUD completo de DXVK aparecerá al reiniciar el juego (mostrando FPS y ms ahora)",Toast.LENGTH_LONG).show();
+                    else if(!"dxvk".equals(chosen)&&dxvkHudBooted)
+                        Toast.makeText(this,"El HUD de DXVK se desactivará al reiniciar el juego",Toast.LENGTH_LONG).show();
+                    dialog.dismiss();
                 }).setNegativeButton("Cancelar",null).show();
     }
     private int dp(int value) { return Math.round(value * getResources().getDisplayMetrics().density); }
@@ -225,6 +254,10 @@ public final class GameActivity extends NativeActivity {
         String language = launch.getStringExtra("language");
         nativeLanguage(language != null ? language : GameOptions.language(this));
         nativeFrameLimit(launch.getIntExtra("frameCap", Integer.parseInt(GameOptions.get(this, GameOptions.FPS))));
+        String hud = launch.getStringExtra("fpsHud");
+        fpsHudMode = hud != null ? hud : GameOptions.get(this, GameOptions.FPS_HUD);
+        dxvkHudBooted = "dxvk".equals(fpsHudMode);
+        nativeDxvkHud(dxvkHudBooted);
         nativeWidescreen(launch.getBooleanExtra("widescreen", GameOptions.get(this, GameOptions.WIDESCREEN).equals("on")));
         nativeMods(launch.getBooleanExtra("mods", GameOptions.get(this, GameOptions.MODS).equals("on")));
         String server = launch.getStringExtra("onlineServer");
@@ -246,7 +279,8 @@ public final class GameActivity extends NativeActivity {
         statusWindow = new PopupWindow(status, ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT, false);
         statusWindow.setTouchable(false);
-        touchControls = new RacingControlsView(this, this::setTouchKey, this::showTextInput,this::showTiltOptions,this::showFrameLimitOptions);
+        touchControls = new RacingControlsView(this, this::setTouchKey, this::showTextInput,this::showTiltOptions,this::showFrameLimitOptions,this::showFpsHudOptions);
+        touchControls.setFpsHudMode(effectiveFpsOverlayMode());
         touchControls.setPointer(GameActivity::nativePointer);
         controlsWindow = new PopupWindow(touchControls, ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT, false);
