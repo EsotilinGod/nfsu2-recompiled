@@ -47,13 +47,20 @@ jobs:
 
       - name: Compile Android Java sources against SDK 35
         run: |
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" >/dev/null
+          SDKMANAGER="$(command -v sdkmanager || find "$ANDROID_HOME/cmdline-tools" -name sdkmanager | sort -V | tail -n 1)"
+          if [ ! -f "$ANDROID_HOME/platforms/android-35/android.jar" ]; then
+            (yes || true) | "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0" >/dev/null
+          fi
+          LAMBDA="$(find "$ANDROID_HOME/build-tools" -name "core-lambda-stubs.jar" | sort -V | tail -n 1)"
+          if [ -z "$LAMBDA" ]; then
+            (yes || true) | "$SDKMANAGER" "build-tools;35.0.0" >/dev/null
+            LAMBDA="$(find "$ANDROID_HOME/build-tools" -name "core-lambda-stubs.jar" | sort -V | tail -n 1)"
+          fi
           mkdir -p /tmp/gen/com/nfsu2/androidevolved /tmp/classes
           cat > /tmp/gen/com/nfsu2/androidevolved/R.java << 'EOF'
           package com.nfsu2.androidevolved;
           public final class R { public static final class drawable { public static final int icono = 0x7f010000; } }
           EOF
-          LAMBDA=$(find "$ANDROID_HOME/build-tools" -name "core-lambda-stubs.jar" | head -n 1)
           javac -encoding UTF-8 --release 11 \
             -classpath "$ANDROID_HOME/platforms/android-35/android.jar:${LAMBDA}" \
             -d /tmp/classes \
@@ -63,10 +70,8 @@ jobs:
   build-apk:
     name: Build Android APK
     needs: verify
-    if: ${{ github.event_name == 'workflow_dispatch' && (inputs.speed2_exe_url != '' || env.HAS_SPEED2_SECRET == 'true') }}
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    env:
-      HAS_SPEED2_SECRET: ${{ secrets.SPEED2_EXE_URL != '' && 'true' || 'false' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -82,7 +87,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y python3-capstone python3-pefile glslang-tools spirv-tools
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+          SDKMANAGER="$(command -v sdkmanager || find "$ANDROID_HOME/cmdline-tools" -name sdkmanager | sort -V | tail -n 1)"
+          (yes || true) | "$SDKMANAGER" \
             "platforms;android-35" \
             "build-tools;35.0.0" \
             "ndk;28.2.13676358" \
@@ -90,9 +96,17 @@ jobs:
 
       - name: Fetch user SPEED2.EXE
         env:
-          EXE_URL: ${{ inputs.speed2_exe_url != '' && inputs.speed2_exe_url || secrets.SPEED2_EXE_URL }}
-          DLL_URL: ${{ inputs.server_dll_url != '' && inputs.server_dll_url || secrets.SERVER_DLL_URL }}
+          INPUT_EXE_URL: ${{ github.event.inputs.speed2_exe_url }}
+          SECRET_EXE_URL: ${{ secrets.SPEED2_EXE_URL }}
+          INPUT_DLL_URL: ${{ github.event.inputs.server_dll_url }}
+          SECRET_DLL_URL: ${{ secrets.SERVER_DLL_URL }}
         run: |
+          EXE_URL="${INPUT_EXE_URL:-$SECRET_EXE_URL}"
+          DLL_URL="${INPUT_DLL_URL:-$SECRET_DLL_URL}"
+          if [ -z "$EXE_URL" ]; then
+            echo "::error::Provide speed2_exe_url input or configure the SPEED2_EXE_URL repository secret."
+            exit 1
+          fi
           mkdir -p /tmp/game_bins
           curl -fL "$EXE_URL" -o /tmp/game_bins/SPEED2.EXE
           if [ -n "$DLL_URL" ]; then
@@ -100,9 +114,11 @@ jobs:
           fi
 
       - name: Lift game C and compile APK
+        env:
+          NFS_ABI: ${{ github.event.inputs.nfs_abi }}
         run: |
           chmod +x scripts/build_android_apk.sh
-          if [ "${{ inputs.nfs_abi }}" = "armeabi-v7a" ]; then
+          if [ "$NFS_ABI" = "armeabi-v7a" ]; then
             export ORG_GRADLE_PROJECT_nfsAbi="armeabi-v7a"
           fi
           if [ -f /tmp/game_bins/server.dll ]; then
@@ -114,6 +130,6 @@ jobs:
       - name: Upload compiled APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: NFSU2-AndroidEvolved-${{ inputs.nfs_abi || 'arm64-v8a' }}
+          name: NFSU2-AndroidEvolved-${{ github.event.inputs.nfs_abi || 'arm64-v8a' }}
           path: android/app/build/outputs/apk/debug/app-debug.apk
           retention-days: 30
