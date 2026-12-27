@@ -17,6 +17,11 @@ DXVK_REF_DIR="$(cd "$ROOT/.." && pwd)/dxvk-native"
 export ANDROID_HOME="${ANDROID_HOME:-/opt/android-sdk}"
 export ANDROID_SDK_ROOT="$ANDROID_HOME"
 
+PYTHON="${PYTHON:-python3}"
+if ! "$PYTHON" -c "import capstone, pefile" >/dev/null 2>&1 && [ -x /usr/bin/python3 ] && /usr/bin/python3 -c "import capstone, pefile" >/dev/null 2>&1; then
+    PYTHON="/usr/bin/python3"
+fi
+
 echo "==> [1/5] Checking git submodules (libadrenotools)..."
 if [ ! -f "$ROOT/third_party/libadrenotools/CMakeLists.txt" ]; then
     git submodule update --init --recursive
@@ -40,10 +45,10 @@ if [ ! -f "$ROOT/build/dxvk-source/ANDROID_PREPARE_SHA256" ]; then
     if [ ! -d "$DXVK_REF_DIR/.git" ]; then
         git clone --branch native-1.9.2b --depth 1 https://github.com/Joshua-Ashton/dxvk-native.git "$DXVK_REF_DIR"
     fi
-    python3 "$ROOT/ports/dxvk_android/prepare.py" "$DXVK_REF_DIR" "$ROOT/build/dxvk-source"
+    "$PYTHON" "$ROOT/ports/dxvk_android/prepare.py" "$DXVK_REF_DIR" "$ROOT/build/dxvk-source"
 fi
 if [ ! -d "$ROOT/build/dxvk-source/generated" ] || [ -z "$(ls -A "$ROOT/build/dxvk-source/generated" 2>/dev/null || true)" ]; then
-    python3 "$ROOT/ports/dxvk_android/shaders.py" "$ROOT/build/dxvk-source"
+    "$PYTHON" "$ROOT/ports/dxvk_android/shaders.py" "$ROOT/build/dxvk-source"
 fi
 
 echo "==> [4/5] Checking lifted C sources (src/recomp/gen)..."
@@ -60,21 +65,21 @@ if [ -n "$SPEED2_EXE" ]; then
     fi
     mkdir -p "$ROOT/work" "$ROOT/src/recomp/gen"
     if ! ls "$ROOT/src/recomp/gen"/recomp_*.c >/dev/null 2>&1; then
-        python3 "$ROOT/scripts/normalize_exe.py" "$SPEED2_EXE" "$ROOT/work/SPEED2.analysis.exe"
-        python3 "$PCRECOMP_DIR/tools/cpp/vtable_scan.py" "$ROOT/work/SPEED2.analysis.exe" --seeds "$ROOT/work/vtable_seeds.json"
-        python3 "$PCRECOMP_DIR/tools/cpp/rtti.py" "$ROOT/work/SPEED2.analysis.exe" --seeds "$ROOT/work/rtti_seeds.json"
-        python3 -c "import json; json.dump(json.load(open('$ROOT/work/vtable_seeds.json')) + json.load(open('$ROOT/work/rtti_seeds.json')), open('$ROOT/work/seeds_all.json', 'w'))"
-        python3 "$ROOT/scripts/run_lift.py" catalog "$ROOT/work/SPEED2.analysis.exe" "$ROOT/work/seeds_all.json" "$ROOT/work/catalog.json"
-        python3 "$ROOT/scripts/run_lift.py" lift "$ROOT/work/SPEED2.analysis.exe" "$ROOT/work/catalog.json" "$ROOT/src/recomp/gen"
+        "$PYTHON" "$ROOT/scripts/normalize_exe.py" "$SPEED2_EXE" "$ROOT/work/SPEED2.analysis.exe"
+        "$PYTHON" "$PCRECOMP_DIR/tools/cpp/vtable_scan.py" "$ROOT/work/SPEED2.analysis.exe" --seeds "$ROOT/work/vtable_seeds.json"
+        "$PYTHON" "$PCRECOMP_DIR/tools/cpp/rtti.py" "$ROOT/work/SPEED2.analysis.exe" --seeds "$ROOT/work/rtti_seeds.json"
+        "$PYTHON" -c "import json; json.dump(json.load(open('$ROOT/work/vtable_seeds.json')) + json.load(open('$ROOT/work/rtti_seeds.json')), open('$ROOT/work/seeds_all.json', 'w'))"
+        "$PYTHON" "$ROOT/scripts/run_lift.py" catalog "$ROOT/work/SPEED2.analysis.exe" "$ROOT/work/seeds_all.json" "$ROOT/work/catalog.json"
+        "$PYTHON" "$ROOT/scripts/run_lift.py" lift "$ROOT/work/SPEED2.analysis.exe" "$ROOT/work/catalog.json" "$ROOT/src/recomp/gen"
     fi
 fi
 
 if [ -n "$SERVER_DLL" ] && [ -f "$SERVER_DLL" ]; then
     mkdir -p "$ROOT/work" "$ROOT/src/recomp/gen_server"
     if ! ls "$ROOT/src/recomp/gen_server"/server_recomp_*.c >/dev/null 2>&1; then
-        python3 "$ROOT/scripts/prepare_module.py" "$SERVER_DLL" 0x00A00000 "$ROOT/work/server.analysis.dll" "$ROOT/work/server_seeds.json"
-        python3 "$ROOT/scripts/run_lift.py" catalog "$ROOT/work/server.analysis.dll" "$ROOT/work/server_seeds.json" "$ROOT/work/server_catalog.json"
-        python3 "$ROOT/scripts/run_lift.py" lift "$ROOT/work/server.analysis.dll" "$ROOT/work/server_catalog.json" "$ROOT/src/recomp/gen_server" --prefix server_
+        "$PYTHON" "$ROOT/scripts/prepare_module.py" "$SERVER_DLL" 0x00A00000 "$ROOT/work/server.analysis.dll" "$ROOT/work/server_seeds.json"
+        "$PYTHON" "$ROOT/scripts/run_lift.py" catalog "$ROOT/work/server.analysis.dll" "$ROOT/work/server_seeds.json" "$ROOT/work/server_catalog.json"
+        "$PYTHON" "$ROOT/scripts/run_lift.py" lift "$ROOT/work/server.analysis.dll" "$ROOT/work/server_catalog.json" "$ROOT/src/recomp/gen_server" --prefix server_
     fi
 fi
 

@@ -3,6 +3,7 @@
 src/recomp/gen/
 # Build output
 build/
+*.apk
 # Run logs and crash dumps (contain guest memory/addresses)
 logs/*
 !logs/.gitkeep
