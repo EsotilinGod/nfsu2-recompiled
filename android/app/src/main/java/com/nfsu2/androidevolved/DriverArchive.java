@@ -249,7 +249,7 @@ final class DriverArchive {
             copyBounded(in, temp, LIMIT, new long[] {0L}, false);
             final Process process = new ProcessBuilder(command)
                     .redirectInput(temp)
-                    .redirectError(ProcessBuilder.Redirect.DISCARD)
+                    .redirectError(new File(File.separatorChar == '\\' ? "NUL" : "/dev/null"))
                     .start();
             final InputStream stdout = process.getInputStream();
             return new FilterInputStream(stdout) {
