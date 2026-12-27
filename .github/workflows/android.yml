@@ -86,7 +86,8 @@ jobs:
       - name: Install lift & shader dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y python3-capstone python3-pefile glslang-tools spirv-tools
+          sudo apt-get install -y python3-pip glslang-tools spirv-tools
+          python3 -m pip install --break-system-packages capstone==5.0.7 pefile || python3 -m pip install capstone==5.0.7 pefile
           SDKMANAGER="$(command -v sdkmanager || find "$ANDROID_HOME/cmdline-tools" -name sdkmanager | sort -V | tail -n 1)"
           (yes || true) | "$SDKMANAGER" \
             "platforms;android-35" \

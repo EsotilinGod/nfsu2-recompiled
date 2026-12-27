@@ -18,7 +18,9 @@ export ANDROID_HOME="${ANDROID_HOME:-/opt/android-sdk}"
 export ANDROID_SDK_ROOT="$ANDROID_HOME"
 
 PYTHON="${PYTHON:-python3}"
-if ! "$PYTHON" -c "import capstone, pefile" >/dev/null 2>&1 && [ -x /usr/bin/python3 ] && /usr/bin/python3 -c "import capstone, pefile" >/dev/null 2>&1; then
+if ! "$PYTHON" -c "import capstone, pefile; assert int(capstone.__version__.split('.')[0]) >= 5" >/dev/null 2>&1 \
+   && [ -x /usr/bin/python3 ] \
+   && /usr/bin/python3 -c "import capstone, pefile; assert int(capstone.__version__.split('.')[0]) >= 5" >/dev/null 2>&1; then
     PYTHON="/usr/bin/python3"
 fi
 
@@ -65,11 +67,18 @@ if [ -n "$SPEED2_EXE" ]; then
     fi
     mkdir -p "$ROOT/work" "$ROOT/src/recomp/gen"
     if ! ls "$ROOT/src/recomp/gen"/recomp_*.c >/dev/null 2>&1; then
-        "$PYTHON" "$ROOT/scripts/normalize_exe.py" "$SPEED2_EXE" "$ROOT/work/SPEED2.analysis.exe"
-        "$PYTHON" "$PCRECOMP_DIR/tools/cpp/vtable_scan.py" "$ROOT/work/SPEED2.analysis.exe" --seeds "$ROOT/work/vtable_seeds.json"
-        "$PYTHON" "$PCRECOMP_DIR/tools/cpp/rtti.py" "$ROOT/work/SPEED2.analysis.exe" --seeds "$ROOT/work/rtti_seeds.json"
-        "$PYTHON" -c "import json; json.dump(json.load(open('$ROOT/work/vtable_seeds.json')) + json.load(open('$ROOT/work/rtti_seeds.json')), open('$ROOT/work/seeds_all.json', 'w'))"
-        "$PYTHON" "$ROOT/scripts/run_lift.py" catalog "$ROOT/work/SPEED2.analysis.exe" "$ROOT/work/seeds_all.json" "$ROOT/work/catalog.json"
+        if [ ! -s "$ROOT/work/SPEED2.analysis.exe" ]; then
+            "$PYTHON" "$ROOT/scripts/normalize_exe.py" "$SPEED2_EXE" "$ROOT/work/SPEED2.analysis.exe"
+        fi
+        if [ ! -s "$ROOT/work/seeds_all.json" ]; then
+            "$PYTHON" "$PCRECOMP_DIR/tools/cpp/vtable_scan.py" "$ROOT/work/SPEED2.analysis.exe" --seeds "$ROOT/work/vtable_seeds.json"
+            "$PYTHON" "$PCRECOMP_DIR/tools/cpp/rtti.py" "$ROOT/work/SPEED2.analysis.exe" --seeds "$ROOT/work/rtti_seeds.json"
+            "$PYTHON" -c "import json; json.dump(json.load(open('$ROOT/work/vtable_seeds.json')) + json.load(open('$ROOT/work/rtti_seeds.json')), open('$ROOT/work/seeds_all.json', 'w'))"
+        fi
+        if [ ! -s "$ROOT/work/catalog.json" ]; then
+            "$PYTHON" "$ROOT/scripts/run_lift.py" catalog "$ROOT/work/SPEED2.analysis.exe" "$ROOT/work/seeds_all.json" "$ROOT/work/catalog.json.tmp"
+            mv -f "$ROOT/work/catalog.json.tmp" "$ROOT/work/catalog.json"
+        fi
         "$PYTHON" "$ROOT/scripts/run_lift.py" lift "$ROOT/work/SPEED2.analysis.exe" "$ROOT/work/catalog.json" "$ROOT/src/recomp/gen"
     fi
 fi
