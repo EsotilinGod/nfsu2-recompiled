@@ -43,7 +43,9 @@ fi
 export PCRECOMP="$PCRECOMP_DIR"
 
 echo "==> [3/5] Preparing DXVK Native 1.9.2b + Vulkan 1.1 shaders..."
-if [ ! -f "$ROOT/build/dxvk-source/ANDROID_PREPARE_SHA256" ]; then
+EXPECTED_PREPARE_SHA256="$(sha256sum "$ROOT/ports/dxvk_android/prepare.py" | awk '{print $1}')"
+ACTUAL_PREPARE_SHA256="$(tr -d '[:space:]' < "$ROOT/build/dxvk-source/ANDROID_PREPARE_SHA256" 2>/dev/null || true)"
+if [ "$ACTUAL_PREPARE_SHA256" != "$EXPECTED_PREPARE_SHA256" ]; then
     if [ ! -d "$DXVK_REF_DIR/.git" ]; then
         git clone --branch native-1.9.2b --depth 1 https://github.com/Joshua-Ashton/dxvk-native.git "$DXVK_REF_DIR"
     fi

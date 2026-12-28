@@ -147,4 +147,30 @@ replace("src/dxvk/dxvk_graphics.cpp", '''    if (m_vkd->vkCreateGraphicsPipeline
 shutil.copy2(pathlib.Path(__file__).parent / "pipeline_cache.cpp", args.output / "src/dxvk/dxvk_pipecache.cpp")
 shutil.copy2(pathlib.Path(__file__).parent / "pipeline_cache.h", args.output / "src/dxvk/dxvk_pipecache.h")
 replace("src/dxvk/dxvk_pipemanager.cpp", '    m_cache     (new DxvkPipelineCache(device->vkd())) {', '    m_cache     (new DxvkPipelineCache(device->vkd(), device->properties().core.properties)) {')
+# Custom Vulkan 1.2/1.3 drivers (such as malisx2 on Mali kbase) may omit the
+# legacy VK_KHR_image_format_list device extension string. DXVK only attaches
+# VkImageFormatListCreateInfoKHR as an optional compression hint on vkCreateImage,
+# so treat it as optional and skip the pNext struct when not enabled. Also log
+# missing required extensions and vkCreateDevice VkResult codes at Error level.
+replace("src/dxvk/dxvk_extensions.h",
+        "DxvkExt khrImageFormatList                = { VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME,                  DxvkExtMode::Required };",
+        "DxvkExt khrImageFormatList                = { VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME,                  DxvkExtMode::Optional };")
+replace("src/dxvk/dxvk_extensions.cpp",
+        'Logger::info(str::format("Required Vulkan extension ", ext->name(), " not supported"));',
+        'Logger::err(str::format("Required Vulkan extension ", ext->name(), " not supported"));')
+replace("src/dxvk/dxvk_adapter.cpp",
+        "namespace dxvk {\n",
+        "namespace dxvk {\n  // True when VK_KHR_image_format_list was enabled on the logical device.\n  bool g_dxvkImageFormatList = true;\n")
+replace("src/dxvk/dxvk_adapter.cpp",
+        '    if (!m_deviceExtensions.enableExtensions(\n          devExtensionList.size(),\n          devExtensionList.data(),\n          extensionsEnabled))\n      throw DxvkError("DxvkAdapter: Failed to create device");\n',
+        '    if (!m_deviceExtensions.enableExtensions(\n          devExtensionList.size(),\n          devExtensionList.data(),\n          extensionsEnabled))\n      throw DxvkError("DxvkAdapter: Failed to create device");\n    g_dxvkImageFormatList = devExtensions.khrImageFormatList.revision() != 0;\n')
+replace("src/dxvk/dxvk_adapter.cpp",
+        '    if (vr != VK_SUCCESS)\n      throw DxvkError("DxvkAdapter: Failed to create device");\n',
+        '    if (vr != VK_SUCCESS) {\n      Logger::err(str::format("DxvkAdapter: vkCreateDevice failed with VkResult ", vr));\n      throw DxvkError("DxvkAdapter: Failed to create device");\n    }\n')
+replace("src/dxvk/dxvk_image.cpp",
+        "namespace dxvk {\n",
+        "namespace dxvk {\n  extern bool g_dxvkImageFormatList;\n")
+replace("src/dxvk/dxvk_image.cpp",
+        "    info.pNext                 = &formatList;\n",
+        "    info.pNext                 = (g_dxvkImageFormatList && createInfo.viewFormatCount > 0) ? &formatList : nullptr;\n")
 (args.output / "ANDROID_PREPARE_SHA256").write_text(hashlib.sha256(pathlib.Path(__file__).read_bytes()).hexdigest() + "\n", encoding="ascii")

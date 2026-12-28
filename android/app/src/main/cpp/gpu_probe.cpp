@@ -4,6 +4,7 @@
 #include "vertex_formats.h"
 #include "vulkan_driver.h"
 #include <jni.h>
+#include <cstdint>
 #include <dlfcn.h>
 #include <sstream>
 #include <string>
@@ -111,20 +112,39 @@ std::string probe(const char* hooks, const char* temp, const char* directory, co
     vkGetPhysicalDeviceQueueFamilyProperties(gpu, &familyCount, nullptr);
     std::vector<VkQueueFamilyProperties> families(familyCount);
     vkGetPhysicalDeviceQueueFamilyProperties(gpu, &familyCount, families.data());
+    uint32_t graphicsFamily = UINT32_MAX;
     for (uint32_t family = 0; family < familyCount; ++family) {
-        if (!(families[family].queueFlags & VK_QUEUE_GRAPHICS_BIT)) continue;
+        constexpr VkQueueFlags needed = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+        if ((families[family].queueFlags & needed) == needed) { graphicsFamily = family; break; }
+    }
+    if (graphicsFamily == UINT32_MAX) {
+        missing.emplace_back("Cola Vulkan gráficos+cómputo");
+        for (uint32_t family = 0; family < familyCount; ++family)
+            if (families[family].queueFlags & VK_QUEUE_GRAPHICS_BIT) { graphicsFamily = family; break; }
+    }
+    if (graphicsFamily != UINT32_MAX) {
         float priority = 1.0f;
         VkDeviceQueueCreateInfo queue{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
-        queue.queueFamilyIndex = family; queue.queueCount = 1; queue.pQueuePriorities = &priority;
+        queue.queueFamilyIndex = graphicsFamily; queue.queueCount = 1; queue.pQueuePriorities = &priority;
         const char* swapchain = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+        VkPhysicalDeviceFeatures enabled{};
+        if (missing.empty()) {
+            enabled.robustBufferAccess = VK_TRUE;
+            enabled.fullDrawIndexUint32 = VK_TRUE;
+            enabled.imageCubeArray = VK_TRUE;
+            enabled.independentBlend = VK_TRUE;
+            enabled.depthBiasClamp = VK_TRUE;
+            enabled.occlusionQueryPrecise = VK_TRUE;
+            enabled.shaderStorageImageWriteWithoutFormat = VK_TRUE;
+        }
         VkDeviceCreateInfo info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
         info.queueCreateInfoCount = 1; info.pQueueCreateInfos = &queue;
         info.enabledExtensionCount = hasExtension(swapchain) ? 1 : 0; info.ppEnabledExtensionNames = &swapchain;
+        info.pEnabledFeatures = missing.empty() ? &enabled : nullptr;
         VkDevice device{};
         deviceResult = vkCreateDevice(gpu, &info, nullptr, &device);
         if (deviceResult == VK_SUCCESS)
             if (auto destroy = reinterpret_cast<PFN_vkDestroyDevice>(getProc(instance, "vkDestroyDevice"))) destroy(device, nullptr);
-        break;
     }
     if (deviceResult != VK_SUCCESS) missing.emplace_back("vkCreateDevice: " + std::to_string(deviceResult));
 
