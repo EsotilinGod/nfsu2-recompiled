@@ -21,6 +21,7 @@
 #include <array>
 #include <vector>
 #include <map>
+#include <unordered_map>
 #include <memory>
 #include <mutex>
 #include <fstream>
@@ -180,6 +181,9 @@ void startStallWatch(){
         }
     }).detach();});
 }
+// Plain counter guarded by MachineMutex: avoids TLS descriptor calls and acquire
+// barriers on every D3D9 call while preserving per-thread adaptive clock intervals.
+int32_t progressBudget=1;
 void yieldGuestMachine(unsigned milliseconds=0,std::chrono::steady_clock::time_point deadline={}) {
     if(!machineLease||!machineLease->owns_lock())throw GuestStop("Guest scheduler ownership missing");
     {auto& trace=currentTrace();trace.func=g_cur_func;trace.esp=g_esp;}
@@ -201,6 +205,7 @@ void yieldGuestMachine(unsigned milliseconds=0,std::chrono::steady_clock::time_p
     }
     else if(milliseconds)std::this_thread::sleep_for(std::chrono::milliseconds(milliseconds));else std::this_thread::yield();
     machineLease->lock();saved.load();
+    progressBudget=1;
 }
 // The same handover for a thread that is blocked: it asks for the machine again when ready()
 // is true (guestSignals.changed() tells it to look), or at `until` (50 ms at most, so a
@@ -211,19 +216,20 @@ template<class Ready> void waitOutsideMachine(std::chrono::steady_clock::time_po
     State saved;saved.save();machineLease->unlock();
     guestSignals.wait(std::min(until,std::chrono::steady_clock::now()+std::chrono::milliseconds(50)),[&]{return stopRequested.load()||ready();});
     machineLease->lock();saved.load();
+    progressBudget=1;
 }
 thread_local bool renderThread=false;
 // Render-thread slice handovers and the time spent getting the machine back.
 uint64_t renderYields=0,machineTurns=0;std::chrono::nanoseconds renderWait{};
 void checkGuestProgress() {
-    while(guestPaused.load()&&!stopRequested.load())yieldGuestMachine(20);
-    if(stopRequested.load())throw GuestStop("Guest execution cancelled");
+    while(guestPaused.load(std::memory_order_relaxed)&&!stopRequested.load(std::memory_order_relaxed))yieldGuestMachine(20);
+    if(stopRequested.load(std::memory_order_relaxed))throw GuestStop("Guest execution cancelled");
     // Imports and lifted back edges can reach this hook many times per frame.
     // Keep cancellation immediate, but amortize full register saves and native
     // scheduler handovers over a short time slice rather than every call.
     // One time slice for whichever guest thread holds the machine.
     //
-    // The render thread (the one that presents) gets 3 ms slices, the others
+    // The render thread (the one that presents) gets 6 ms slices, the others
     // 500 us. Every handover wakes the queued threads one after another; on the
     // Redmi Note 8 profile the render thread spent 56% of its wall time waiting
     // to get the machine back after 500 us slices, while the other guest
@@ -246,23 +252,24 @@ void checkGuestProgress() {
     // opposite orders, and a handover between the two acquisitions deadlocked the
     // loading screen (MW #951, #1058). The window is a few microseconds; 1 ms
     // (0.1.18) also lengthened the slices of workers on little cores.
-    thread_local unsigned checkpoints=0,interval=64;
+    thread_local uint32_t interval=64;
     thread_local std::chrono::steady_clock::time_point lastClockCheck{};
-    if(++checkpoints>=interval){
-        checkpoints=0;
-        auto now=std::chrono::steady_clock::now();
-        auto gap=now-lastClockCheck;lastClockCheck=now;
-        if(gap<std::chrono::microseconds(50)){if(interval<1024u)interval*=2;}
-        else if(gap>std::chrono::microseconds(200)&&interval>64u)interval/=2;
-        if(now>bootDeadline)throw GuestStop("CRT bring-up time budget reached at "+hex(g_cur_func));
-        auto slice=renderThread?std::chrono::microseconds(3000):std::chrono::microseconds(500);
-        if(currentTrace().holding)slice+=std::chrono::microseconds(300);
-        if(now-machine.acquired>=slice&&machine.hasWaiters()){
-            yieldGuestMachine();
-            if(renderThread){++renderYields;renderWait+=std::chrono::steady_clock::now()-now;}
-        }
+    auto now=std::chrono::steady_clock::now();
+    auto gap=now-lastClockCheck;lastClockCheck=now;
+    if(gap<std::chrono::microseconds(50)){if(interval<1024u)interval*=2;}
+    else if(gap>std::chrono::microseconds(200)&&interval>64u)interval/=2;
+    progressBudget=static_cast<int32_t>(interval);
+    if(now>bootDeadline)throw GuestStop("CRT bring-up time budget reached at "+hex(g_cur_func));
+    auto slice=renderThread?std::chrono::microseconds(6000):std::chrono::microseconds(500);
+    if(currentTrace().holding)slice+=std::chrono::microseconds(300);
+    if(now-machine.acquired>=slice&&machine.hasWaiters()){
+        yieldGuestMachine();
+        if(renderThread){++renderYields;renderWait+=std::chrono::steady_clock::now()-now;}
     }
     if(!guestThreadFault.empty())throw GuestStop(guestThreadFault);
+}
+inline void checkGuestProgressFast() {
+    if(__builtin_expect(--progressBudget<=0,0))checkGuestProgress();
 }
 constexpr uint32_t importBase = 0x7f000000u;
 constexpr uint32_t stackBase = 0x20000000u, stackSize = 16u << 20, tib = 0x21000000u;
@@ -640,8 +647,154 @@ void testGuestCriticalSections(){
 }
 uint32_t dynamicThunkAddress{};
 void generatedTestCallback(){++generatedTestCalls;ret(read32(arg(0)),0);}
+enum class ThunkOpKind:uint8_t {
+    LoadEsiFromStack,CallEsi,AddEsi,StoreEax,LoadEax,LoadEcx,MovEaxEcx,
+    CmpEaxEcx,ImulEax,BranchCond,StoreZeroByteEsi,AddEax,SubEax
+};
+struct ThunkOp {
+    ThunkOpKind kind;
+    uint8_t cc=0;
+    uint32_t value=0;
+    uint32_t target=0;
+    recomp_func_t fn=nullptr;
+};
+struct CompiledThunk {
+    std::vector<uint8_t> rawBytes;
+    std::vector<ThunkOp> ops;
+};
+std::unordered_map<uint32_t,CompiledThunk> compiledThunks;
+bool tryCompileThunk(uint32_t start,CompiledThunk& out){
+    if(!memory->readable(start,5)||read32(start)!=0x24748b56u||*static_cast<uint8_t*>(ptr(start+4,1))!=8)return false;
+    uint32_t pc=start;
+    unsigned saved=0,arguments=0,totalArguments=0;
+    bool pending=false,stackCleared=false,popped=false,compared=false;
+    auto byte=[&](uint8_t& b){if(!memory->readable(pc,1))return false;b=*static_cast<const uint8_t*>(ptr(pc++,1));return true;};
+    auto word=[&](uint32_t& w){if(!memory->readable(pc,4))return false;w=read32(pc);pc+=4;return true;};
+    std::unordered_map<uint32_t,size_t> pcToOp;
+    std::vector<std::pair<size_t,uint32_t>> branches;
+    out.ops.clear();
+    for(unsigned steps=0;steps<4096&&pc-start<65536;++steps){
+        uint32_t instruction=pc;
+        pcToOp.emplace(instruction,out.ops.size());
+        uint8_t op=0;if(!byte(op))return false;
+        if(op==0x56){if(!saved){saved=1;}else{++arguments;++totalArguments;pending=true;stackCleared=false;}continue;}
+        if(op==0xe8&&pending){uint32_t dw=0;if(!word(dw))return false;uint32_t target=pc+static_cast<int32_t>(dw);
+            recomp_func_t fn=generatedTestActive&&target==generatedTestTarget?generatedTestCallback:recomp_lookup(target);
+            if(!fn)return false;
+            ThunkOp item{};item.kind=ThunkOpKind::CallEsi;item.target=target;item.fn=fn;out.ops.push_back(item);
+            pending=false;continue;}
+        if(op==0x83){uint8_t form=0,delta=0;if(!byte(form)||!byte(delta))return false;
+            if(form==0xc6){ThunkOp item{};item.kind=ThunkOpKind::AddEsi;item.value=uint32_t(int32_t(int8_t(delta)));out.ops.push_back(item);compared=false;continue;}
+            if(form==0xc4&&uint32_t(int32_t(int8_t(delta)))==arguments*4&&!pending){stackCleared=true;arguments=0;compared=false;continue;}
+            return false;}
+        if(op==0x81){uint8_t form=0;uint32_t delta=0;if(!byte(form)||!word(delta))return false;
+            if(form==0xc6){ThunkOp item{};item.kind=ThunkOpKind::AddEsi;item.value=delta;out.ops.push_back(item);compared=false;continue;}
+            if(form==0xc4&&delta==arguments*4&&!pending){stackCleared=true;arguments=0;compared=false;continue;}
+            return false;}
+        if(op==0x89){uint8_t form=0;if(!byte(form))return false;uint32_t offset=0;
+            if(form==0x86){if(!word(offset))return false;}else if(form==0x46){uint8_t off8=0;if(!byte(off8))return false;offset=off8;}else return false;
+            ThunkOp item{};item.kind=ThunkOpKind::StoreEax;item.value=offset;out.ops.push_back(item);continue;}
+        if(op==0x8b){uint8_t form=0;if(!byte(form))return false;
+            if(form==0x74||form==0xb4){uint8_t sib=0;if(!byte(sib))return false;uint32_t offset=0;
+                if(form==0x74){uint8_t off8=0;if(!byte(off8))return false;offset=uint32_t(int32_t(int8_t(off8)));}else{if(!word(offset))return false;}
+                if(sib==0x24&&saved&&offset==4*(saved+arguments)+4){ThunkOp item{};item.kind=ThunkOpKind::LoadEsiFromStack;out.ops.push_back(item);continue;}
+                return false;}
+            if(form==0x46){uint8_t off8=0;if(!byte(off8))return false;ThunkOp item{};item.kind=ThunkOpKind::LoadEax;item.value=off8;out.ops.push_back(item);continue;}
+            if(form==0x06){ThunkOp item{};item.kind=ThunkOpKind::LoadEax;item.value=0;out.ops.push_back(item);continue;}
+            if(form==0x4e){uint8_t off8=0;if(!byte(off8))return false;ThunkOp item{};item.kind=ThunkOpKind::LoadEcx;item.value=uint32_t(int32_t(int8_t(off8)));out.ops.push_back(item);continue;}
+            if(form==0x8e){uint32_t off=0;if(!word(off))return false;ThunkOp item{};item.kind=ThunkOpKind::LoadEcx;item.value=off;out.ops.push_back(item);continue;}
+            if(form==0x0e){ThunkOp item{};item.kind=ThunkOpKind::LoadEcx;item.value=0;out.ops.push_back(item);continue;}
+            if(form==0xc1){ThunkOp item{};item.kind=ThunkOpKind::MovEaxEcx;out.ops.push_back(item);continue;}
+            return false;}
+        if(op==0x3b){uint8_t b=0;if(!byte(b)||b!=0xc1)return false;ThunkOp item{};item.kind=ThunkOpKind::CmpEaxEcx;out.ops.push_back(item);compared=true;continue;}
+        if(op==0x0f){uint8_t b=0,form=0;if(!byte(b)||b!=0xaf||!byte(form))return false;uint32_t offset=0;
+            if(form==0x46){uint8_t off8=0;if(!byte(off8))return false;offset=uint32_t(int32_t(int8_t(off8)));}
+            else if(form==0x86){if(!word(offset))return false;}
+            else if(form!=0x06)return false;
+            ThunkOp item{};item.kind=ThunkOpKind::ImulEax;item.value=offset;out.ops.push_back(item);compared=false;continue;}
+        if(op>=0x7c&&op<=0x7f&&compared){uint8_t d=0;if(!byte(d))return false;uint32_t target=pc+int32_t(int8_t(d));
+            if(target<start||target-start>=65536)return false;
+            ThunkOp item{};item.kind=ThunkOpKind::BranchCond;item.cc=op;branches.emplace_back(out.ops.size(),target);out.ops.push_back(item);continue;}
+        if(op==0xc6){uint8_t b1=0,b2=0,b3=0;if(!byte(b1)||!byte(b2)||!byte(b3)||b1!=0x46||b2!=0||b3!=0)return false;
+            ThunkOp item{};item.kind=ThunkOpKind::StoreZeroByteEsi;out.ops.push_back(item);continue;}
+        if(op==0x03||op==0x2b){uint8_t form=0;if(!byte(form))return false;uint32_t offset=0;
+            if(form==0x46){uint8_t off8=0;if(!byte(off8))return false;offset=uint32_t(int32_t(int8_t(off8)));}
+            else if(form==0x86){if(!word(offset))return false;}
+            else if(form!=0x06)return false;
+            ThunkOp item{};item.kind=op==0x03?ThunkOpKind::AddEax:ThunkOpKind::SubEax;item.value=offset;out.ops.push_back(item);compared=false;continue;}
+        if(op==0x5e&&stackCleared&&!pending){popped=true;continue;}
+        if(op==0xc3&&popped&&saved&&totalArguments>0&&!arguments){
+            for(auto& [index,target]:branches){
+                auto found=pcToOp.find(target);if(found==pcToOp.end())return false;
+                out.ops[index].value=static_cast<uint32_t>(found->second);
+            }
+            size_t len=size_t(pc-start);
+            if(!memory->readable(start,len))return false;
+            out.rawBytes.resize(len);
+            std::memcpy(out.rawBytes.data(),ptr(start,len),len);
+            return true;}
+        return false;
+    }
+    return false;
+}
+void executeCompiledThunk(uint32_t start,const CompiledThunk& compiled){
+    uint8_t* base=static_cast<uint8_t*>(memory->base());
+    auto memRead32=[base](uint32_t va){if(uint64_t(va)>GuestMemory::size-4)throw GuestStop("Guest range outside the guest address space");uint32_t v;std::memcpy(&v,base+va,4);return v;};
+    auto memWrite32=[base](uint32_t va,uint32_t v){if(uint64_t(va)>GuestMemory::size-4)throw GuestStop("Guest range outside the guest address space");std::memcpy(base+va,&v,4);};
+    uint32_t originalEsi=g_esi,esi=0,eax=g_eax,ecx=g_ecx,originalEsp=g_esp;
+    int comparison=0;
+    const auto& ops=compiled.ops;
+    const size_t count=ops.size();
+    unsigned steps=0;
+    for(size_t i=0;i<count;++i){
+        if(++steps>=4096)throw GuestStop("Generated callback budget reached at "+hex(start));
+        const auto& op=ops[i];
+        switch(op.kind){
+        case ThunkOpKind::LoadEsiFromStack:esi=memRead32(originalEsp+4);break;
+        case ThunkOpKind::CallEsi:{
+            uint32_t caller=g_cur_func,stack=g_esp;
+            g_esp-=4;memWrite32(g_esp,esi);g_esp-=4;memWrite32(g_esp,RECOMP_RETADDR);
+            op.fn();g_esp+=4;g_cur_func=caller;
+            if(g_esp!=stack)throw GuestStop("Generated callback stack imbalance calling "+hex(op.target));
+            eax=g_eax;break;}
+        case ThunkOpKind::AddEsi:esi+=op.value;break;
+        case ThunkOpKind::StoreEax:memWrite32(esi+op.value,eax);break;
+        case ThunkOpKind::LoadEax:eax=memRead32(esi+op.value);break;
+        case ThunkOpKind::LoadEcx:ecx=memRead32(esi+op.value);break;
+        case ThunkOpKind::MovEaxEcx:eax=ecx;break;
+        case ThunkOpKind::CmpEaxEcx:comparison=int32_t(eax)<int32_t(ecx)?-1:int32_t(eax)>int32_t(ecx)?1:0;break;
+        case ThunkOpKind::ImulEax:eax*=memRead32(esi+op.value);break;
+        case ThunkOpKind::BranchCond:{
+            bool taken=op.cc==0x7c?comparison<0:op.cc==0x7d?comparison>=0:op.cc==0x7e?comparison<=0:comparison>0;
+            if(taken)i=static_cast<size_t>(op.value)-1;break;}
+        case ThunkOpKind::StoreZeroByteEsi:
+            if(uint64_t(esi)>=GuestMemory::size)throw GuestStop("Guest range outside the guest address space");
+            base[esi]=0;break;
+        case ThunkOpKind::AddEax:eax+=memRead32(esi+op.value);break;
+        case ThunkOpKind::SubEax:eax-=memRead32(esi+op.value);break;
+        }
+    }
+    g_eax=eax;g_ecx=ecx;g_esi=originalEsi;g_esp=originalEsp+4;
+    static unsigned completed=0;if(++completed<=3)NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Generated x86 callback translated: %08x, %zu operations",start,count);
+}
 void dynamicThunk(){
     uint32_t start=dynamicThunkAddress,pc=start;
+    auto cached=compiledThunks.find(start);
+    if(cached!=compiledThunks.end()&&memory->readable(start,cached->second.rawBytes.size())&&
+       std::memcmp(ptr(start,cached->second.rawBytes.size()),cached->second.rawBytes.data(),cached->second.rawBytes.size())==0){
+        executeCompiledThunk(start,cached->second);return;
+    }
+    CompiledThunk compiled;
+    if(tryCompileThunk(start,compiled)){
+        if(compiledThunks.size()<128){
+            auto [it,inserted]=compiledThunks.insert_or_assign(start,std::move(compiled));
+            (void)inserted;
+            executeCompiledThunk(start,it->second);
+        }else{
+            executeCompiledThunk(start,compiled);
+        }
+        return;
+    }
     if(!memory->readable(start,5)||read32(start)!=0x24748b56u||*static_cast<uint8_t*>(ptr(start+4,1))!=8)
         throw GuestStop("Invalid generated callback at "+hex(start));
     uint32_t originalEsi=g_esi,esi=0,eax=g_eax,ecx=g_ecx,originalEsp=g_esp;
@@ -730,8 +883,8 @@ void testGeneratedCallbacks(){
                 throw GuestStop("Generated callback long routine/signed clamp failed");
         }
         if(generatedTestCalls!=300)throw GuestStop("Generated callback call count failed");
-    }catch(...){generatedTestActive=false;heaps->free(GuestHeaps::process,code);heaps->free(GuestHeaps::process,data);throw;}
-    generatedTestActive=false;heaps->free(GuestHeaps::process,code);heaps->free(GuestHeaps::process,data);
+    }catch(...){compiledThunks.clear();generatedTestActive=false;heaps->free(GuestHeaps::process,code);heaps->free(GuestHeaps::process,data);throw;}
+    compiledThunks.clear();generatedTestActive=false;heaps->free(GuestHeaps::process,code);heaps->free(GuestHeaps::process,data);
     NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Generated callbacks passed 300 calls, long context reload, signed clamps, 32-bit multiply/add/subtract, stack cleanup and guards");
 }
 } // namespace
@@ -789,8 +942,22 @@ extern "C" recomp_func_t recomp_lookup_manual(uint32_t va) {
     }
     return nfs_override_lookup(va);
 }
+namespace {
+struct ICallCacheEntry {uint32_t va=UINT32_MAX;recomp_func_t fn=nullptr;};
+std::array<ICallCacheEntry,512> icallCache{};
+uint32_t icallSlot(uint32_t va){return (va^(va>>9))&511u;}
+recomp_func_t recomp_resolve_icall_miss(uint32_t va){
+    recomp_func_t fn=recomp_lookup_manual(va);
+    if(!fn)fn=recomp_lookup(va);
+    if(fn&&va<GuestHeaps::firstArena&&!timerTestActive&&!generatedTestActive){
+        auto& slot=icallCache[icallSlot(va)];
+        slot.va=va;slot.fn=fn;
+    }
+    return fn;
+}
+}
 extern "C" recomp_func_t recomp_lookup_import(uint32_t va) {
-    checkGuestProgress();
+    checkGuestProgressFast();
     if(va>=soundMethodBase+0x1000&&va<soundMethodBase+0x3000&&!(va%16)){soundToken=va;return soundDispatch;}
     if(va>=inputMethodBase+0x1000&&va<inputMethodBase+0x5000&&!(va%16)){inputToken=va;return inputDispatch;}  // kinds 1-4: DirectInput, keyboard, mouse, gamepad
 #if defined(__ANDROID__) || defined(NFS_D3D9_BACKEND)
@@ -803,6 +970,21 @@ extern "C" recomp_func_t recomp_lookup_import(uint32_t va) {
     if(++imports[index].calls<=3)
         NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Guest import %s from %08x",imports[index].name.c_str(),g_cur_func);
     return imports[index].function;
+}
+extern "C" recomp_func_t recomp_resolve_icall(uint32_t va) {
+#if defined(__ANDROID__) || defined(NFS_D3D9_BACKEND)
+    if(__builtin_expect((va-0x7e001000u)<0xf000u&&!(va&15u),1)){
+        checkGuestProgressFast();
+        d3dToken=va;
+        return d3dDispatch;
+    }
+#endif
+    if(__builtin_expect(va<0x7c000000u,1)){
+        auto& entry=icallCache[icallSlot(va)];
+        if(__builtin_expect(entry.va==va,1))return entry.fn;
+        return recomp_resolve_icall_miss(va);
+    }
+    return recomp_lookup_import(va);
 }
 extern "C" void recomp_unresolved(const char* kind,uint32_t va,uint32_t from) {
     if(from==0x00725520u&&memory){

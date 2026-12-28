@@ -34,3 +34,41 @@ static inline void nfs_guest_cpuid(uint32_t leaf) {
 }
 #undef CPUID
 #define CPUID(a,b,c,d) do { RECOMP_REGS_OUT(); nfs_guest_cpuid((a)); RECOMP_REGS_IN(); } while (0)
+#if defined(RECOMP_GENERATED_CODE) && defined(RECOMP_LOCAL_REGS) && !defined(RECOMP_FLAT_MEMORY)
+#undef RECOMP_REGS_LOCALS
+#define RECOMP_REGS_LOCALS \
+    uint32_t l_eax = g_eax, l_ecx = g_ecx, l_edx = g_edx, l_ebx = g_ebx, \
+             l_esp = g_esp, l_esi = g_esi, l_edi = g_edi, l_ebp = g_ebp; \
+    const ptrdiff_t _l_mem_base = g_mem_base;
+#undef ADDR
+#define ADDR(va) ((uintptr_t)(uint32_t)(va) + _l_mem_base)
+#endif
+extern recomp_func_t recomp_resolve_icall(uint32_t va);
+#undef RECOMP_ICALL
+#define RECOMP_ICALL(target_va) do { \
+    uint32_t _va = (uint32_t)(target_va); \
+    recomp_func_t _fn = recomp_resolve_icall(_va); \
+    if (__builtin_expect(_fn != 0, 1)) { \
+        uint32_t _caller = g_cur_func; \
+        PUSH32(esp, RECOMP_RETADDR); \
+        RECOMP_FLAGS_OUT(); \
+        RECOMP_REGS_OUT(); \
+        _fn(); \
+        RECOMP_REGS_IN(); \
+        g_cur_func = _caller; \
+    } else { \
+        RECOMP_MISS("ICALL", _va); \
+        eax = 0; \
+    } \
+} while(0)
+#undef RECOMP_ITAIL
+#define RECOMP_ITAIL(target_va) do { \
+    uint32_t _va = (uint32_t)(target_va); \
+    recomp_func_t _fn = recomp_resolve_icall(_va); \
+    if (__builtin_expect(_fn != 0, 1)) { \
+        RECOMP_FLAGS_OUT(); RECOMP_REGS_OUT(); _fn(); RECOMP_REGS_IN(); \
+    } else if (_va == RECOMP_RETADDR) { \
+    } else { \
+        RECOMP_MISS("ITAIL", _va); \
+    } \
+} while(0)

@@ -65,7 +65,7 @@ inline void stayOnPerformanceCores(bool mainThread=false){
 inline unsigned machineSpinFor(){
     const cpu_set_t& fast=performanceCores();long fastest=0;
     for(unsigned cpu=0;cpu<32;++cpu)fastest=std::max(fastest,readCpuValue(cpu,"cpufreq/cpuinfo_max_freq"));
-    const unsigned spin=CPU_COUNT(&fast)>=4&&fastest>=2500000?100:0;
+    const unsigned spin=CPU_COUNT(&fast)>=4&&fastest>=2500000?250:0;
     NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Guest threads: fastest core %ld MHz, turn watch %u us",fastest/1000,spin);
     return spin;
 }

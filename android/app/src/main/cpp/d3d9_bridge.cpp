@@ -53,13 +53,58 @@ std::atomic<ANativeWindow*> hostWindow{nullptr};
 std::atomic<bool> surfaceRequested{false},surfaceAvailable{false};
 void* pointer(uint32_t address){return address?static_cast<uint8_t*>(guestBase)+address:nullptr;}
 void write(uint32_t address,uint32_t value){if(!address)throw std::runtime_error("Null D3D9 output");std::memcpy(pointer(address),&value,4);}
+bool guestCountedKind(Kind kind){return kind==Kind::Texture||kind==Kind::Cube||kind==Kind::VertexBuffer||kind==Kind::IndexBuffer;}
+struct DeviceStateCache {
+    IDirect3DDevice9* device=nullptr;
+    uint32_t deviceGuest=0;
+    bool recording=false;
+    uint32_t renderState[256]{};
+    uint8_t renderStateValid[256]{};
+    uint32_t samplerState[16][16]{};
+    uint8_t samplerStateValid[16][16]{};
+    uint32_t tss[8][36]{};
+    uint8_t tssValid[8][36]{};
+    uint32_t texture[16]{};
+    uint8_t textureValid[16]{};
+    struct Stream { uint32_t vb,offset,stride; uint8_t valid; } streams[16]{};
+    uint32_t indices=0,vertexDecl=0,vertexShader=0,pixelShader=0;
+    bool indicesValid=false,vertexDeclValid=false,vertexShaderValid=false,pixelShaderValid=false;
+    void invalidateAll(IDirect3DDevice9* dev,uint32_t guest){
+        device=dev;deviceGuest=guest;recording=false;
+        std::memset(renderStateValid,0,sizeof(renderStateValid));
+        std::memset(samplerStateValid,0,sizeof(samplerStateValid));
+        std::memset(tssValid,0,sizeof(tssValid));
+        std::memset(textureValid,0,sizeof(textureValid));
+        std::memset(streams,0,sizeof(streams));
+        indices=vertexDecl=vertexShader=pixelShader=0;
+        indicesValid=vertexDeclValid=vertexShaderValid=pixelShaderValid=false;
+    }
+    void onRetireHandle(uint32_t handle){
+        if(!handle)return;
+        if(handle==deviceGuest){invalidateAll(nullptr,0);return;}
+        for(unsigned i=0;i<16;++i){
+            if(textureValid[i]&&texture[i]==handle){texture[i]=0;textureValid[i]=0;}
+            if(streams[i].valid&&streams[i].vb==handle){streams[i].vb=0;streams[i].offset=0;streams[i].stride=0;streams[i].valid=0;}
+        }
+        if(indicesValid&&indices==handle){indices=0;indicesValid=false;}
+        if(vertexDeclValid&&vertexDecl==handle){vertexDecl=0;vertexDeclValid=false;}
+        if(vertexShaderValid&&vertexShader==handle){vertexShader=0;vertexShaderValid=false;}
+        if(pixelShaderValid&&pixelShader==handle){pixelShader=0;pixelShaderValid=false;}
+    }
+};
+DeviceStateCache stateCache;
 uint32_t wrap(IUnknown* native,Kind kind){
-    if(!native)return 0;auto previous=addresses.find(native);if(previous!=addresses.end()){++objects.at(previous->second).references;return previous->second;}
+    if(!native)return 0;auto previous=addresses.find(native);if(previous!=addresses.end()){
+        // Textures and buffers hold one native reference per live wrapper (see dispatch).
+        auto& known=objects.at(previous->second);if(guestCountedKind(known.kind)&&known.references)native->Release();
+        ++known.references;return previous->second;}
     static constexpr uint32_t sizes[]={0,17,119,22,22,17,14,14,5,5,5,6,8,10,22,11};
     uint32_t count=sizes[static_cast<uint32_t>(kind)];
     uint32_t table=allocateGuest(count*4),object=allocateGuest(4);
     for(uint32_t i=0;i<count;++i)write(table+i*4,methodBase+static_cast<uint32_t>(kind)*4096+i*16);
-    write(object,table);objects.emplace(object,Object{native,kind});addresses.emplace(native,object);return object;
+    write(object,table);objects.emplace(object,Object{native,kind});addresses.emplace(native,object);
+    if(kind==Kind::Device)stateCache.invalidateAll(static_cast<IDirect3DDevice9*>(native),object);
+    return object;
 }
 // The guest handle's kind decides the interface: D3D9 interfaces form single
 // inheritance chains from IUnknown, so once the kind matches, static_cast is
@@ -83,6 +128,7 @@ template<class T>T* nativeObject(uint32_t address){
 }
 uint32_t wrapTexture(IDirect3DBaseTexture9* texture){if(!texture)return 0;switch(texture->GetType()){case D3DRTYPE_TEXTURE:return wrap(texture,Kind::Texture);case D3DRTYPE_CUBETEXTURE:return wrap(texture,Kind::Cube);case D3DRTYPE_VOLUMETEXTURE:return wrap(texture,Kind::VolumeTexture);default:throw std::runtime_error("Unknown D3D9 base texture type");}}
 void retireGuestObject(uint32_t address){
+    stateCache.onRetireHandle(address);
     auto& slot=objectCache[objectCacheSlot(address)];
     if(slot.address==address){slot.address=0;slot.object=nullptr;}
     auto found=objects.find(address);if(found==objects.end())return;
@@ -163,13 +209,16 @@ void configureD3D9Bridge(void* base,uint32_t (*allocator)(uint32_t),void (*deall
 #endif
 }
 void shutdownD3D9Bridge(){
+    stateCache.invalidateAll(nullptr,0);
     for(auto& lock:resourceLocks)freeGuest(lock.second.guest);resourceLocks.clear();
     clearLockPool();
     formatSupportCache.clear();
     clearObjectCache();
     for(uint32_t kind=15;kind;--kind)for(auto it=objects.begin();it!=objects.end();){
         if(static_cast<uint32_t>(it->second.kind)!=kind){++it;continue;}
-        auto object=it->second;for(uint32_t n=0;n<object.references;++n)object.native->Release();
+        auto object=it->second;
+        uint32_t nativeReleases=guestCountedKind(object.kind)?(object.references?1u:0u):object.references;
+        for(uint32_t n=0;n<nativeReleases;++n)object.native->Release();
         uint32_t table;std::memcpy(&table,pointer(it->first),4);freeGuest(table);freeGuest(it->first);addresses.erase(object.native);it=objects.erase(it);
     }
     clearObjectCache();
@@ -205,6 +254,89 @@ void noteVertexDeclaration(const D3DVERTEXELEMENT9* elements){
 bool deviceResetPending=false;
 uint32_t dispatchGuestD3D9(uint32_t token,const uint32_t* args,uint32_t* argumentCount){
     uint32_t kind=(token-methodBase)/4096,method=((token-methodBase)%4096)/16;
+    if(__builtin_expect(kind==2&&args[0]==stateCache.deviceGuest&&stateCache.device!=nullptr,1)){
+        auto device=stateCache.device;
+        if(__builtin_expect(!stateCache.recording,1)){
+            switch(method){
+            case 57:{*argumentCount=3;uint32_t s=args[1],v=args[2];
+                if(__builtin_expect(s<256u&&(s>=D3DRS_ZENABLE||s==0),1)){
+                    if(stateCache.renderStateValid[s]&&stateCache.renderState[s]==v)return D3D_OK;
+                    HRESULT hr=device->SetRenderState(static_cast<D3DRENDERSTATETYPE>(s),static_cast<DWORD>(v));
+                    if(SUCCEEDED(hr)){stateCache.renderState[s]=v;stateCache.renderStateValid[s]=1;}
+                    return hr;
+                }
+                return device->SetRenderState(static_cast<D3DRENDERSTATETYPE>(s),static_cast<DWORD>(v));}
+            case 69:{*argumentCount=4;uint32_t smp=args[1],type=args[2],v=args[3];
+                if(__builtin_expect(smp<16u&&type>=1u&&type<=13u,1)){
+                    if(stateCache.samplerStateValid[smp][type]&&stateCache.samplerState[smp][type]==v)return D3D_OK;
+                    HRESULT hr=device->SetSamplerState(static_cast<DWORD>(smp),static_cast<D3DSAMPLERSTATETYPE>(type),static_cast<DWORD>(v));
+                    if(SUCCEEDED(hr)){stateCache.samplerState[smp][type]=v;stateCache.samplerStateValid[smp][type]=1;}
+                    return hr;
+                }
+                break;}
+            case 67:{*argumentCount=4;uint32_t stg=args[1],type=args[2],v=args[3];
+                if(__builtin_expect(stg<8u&&type>=1u&&type<=32u,1)){
+                    if(stateCache.tssValid[stg][type]&&stateCache.tss[stg][type]==v)return D3D_OK;
+                    HRESULT hr=device->SetTextureStageState(static_cast<DWORD>(stg),static_cast<D3DTEXTURESTAGESTATETYPE>(type),static_cast<DWORD>(v));
+                    if(SUCCEEDED(hr)){stateCache.tss[stg][type]=v;stateCache.tssValid[stg][type]=1;}
+                    return hr;
+                }
+                break;}
+            case 65:{*argumentCount=3;uint32_t stg=args[1],tex=args[2];
+                if(__builtin_expect(stg<16u,1)){
+                    if(stateCache.textureValid[stg]&&stateCache.texture[stg]==tex)return D3D_OK;
+                    HRESULT hr=device->SetTexture(static_cast<DWORD>(stg),nativeObject<IDirect3DBaseTexture9>(tex));
+                    if(SUCCEEDED(hr)){stateCache.texture[stg]=tex;stateCache.textureValid[stg]=1;}
+                    return hr;
+                }
+                break;}
+            case 82:{*argumentCount=7;
+                return device->DrawIndexedPrimitive(static_cast<D3DPRIMITIVETYPE>(args[1]),static_cast<INT>(args[2]),static_cast<UINT>(args[3]),static_cast<UINT>(args[4]),static_cast<UINT>(args[5]),static_cast<UINT>(args[6]));}
+            case 100:{*argumentCount=5;uint32_t st=args[1],vb=args[2],off=args[3],stride=args[4];
+                if(__builtin_expect(st<16u,1)){
+                    auto& c=stateCache.streams[st];
+                    if(c.valid&&c.vb==vb&&(vb==0||(c.offset==off&&c.stride==stride)))return D3D_OK;
+                    HRESULT hr=device->SetStreamSource(static_cast<UINT>(st),nativeObject<IDirect3DVertexBuffer9>(vb),static_cast<UINT>(off),static_cast<UINT>(stride));
+                    if(SUCCEEDED(hr)){c.vb=vb;c.offset=off;c.stride=stride;c.valid=1;}
+                    return hr;
+                }
+                break;}
+            case 104:{*argumentCount=2;uint32_t ib=args[1];
+                if(stateCache.indicesValid&&stateCache.indices==ib)return D3D_OK;
+                HRESULT hr=device->SetIndices(nativeObject<IDirect3DIndexBuffer9>(ib));
+                if(SUCCEEDED(hr)){stateCache.indices=ib;stateCache.indicesValid=true;}
+                return hr;}
+            case 87:{*argumentCount=2;uint32_t decl=args[1];
+                if(stateCache.vertexDeclValid&&stateCache.vertexDecl==decl)return D3D_OK;
+                HRESULT hr=device->SetVertexDeclaration(nativeObject<IDirect3DVertexDeclaration9>(decl));
+                if(SUCCEEDED(hr)){stateCache.vertexDecl=decl;stateCache.vertexDeclValid=true;}
+                return hr;}
+            case 92:{*argumentCount=2;uint32_t vs=args[1];
+                if(stateCache.vertexShaderValid&&stateCache.vertexShader==vs)return D3D_OK;
+                HRESULT hr=device->SetVertexShader(nativeObject<IDirect3DVertexShader9>(vs));
+                if(SUCCEEDED(hr)){stateCache.vertexShader=vs;stateCache.vertexShaderValid=true;}
+                return hr;}
+            case 107:{*argumentCount=2;uint32_t ps=args[1];
+                if(stateCache.pixelShaderValid&&stateCache.pixelShader==ps)return D3D_OK;
+                HRESULT hr=device->SetPixelShader(nativeObject<IDirect3DPixelShader9>(ps));
+                if(SUCCEEDED(hr)){stateCache.pixelShader=ps;stateCache.pixelShaderValid=true;}
+                return hr;}
+            case 89:{*argumentCount=2;stateCache.vertexDeclValid=false;return device->SetFVF(static_cast<DWORD>(args[1]));}
+            case 83:{*argumentCount=5;stateCache.streams[0].valid=0;
+                return device->DrawPrimitiveUP(static_cast<D3DPRIMITIVETYPE>(args[1]),static_cast<UINT>(args[2]),static_cast<const void*>(pointer(args[3])),static_cast<UINT>(args[4]));}
+            case 84:{*argumentCount=9;stateCache.streams[0].valid=0;stateCache.indicesValid=false;
+                return device->DrawIndexedPrimitiveUP(static_cast<D3DPRIMITIVETYPE>(args[1]),static_cast<UINT>(args[2]),static_cast<UINT>(args[3]),static_cast<UINT>(args[4]),static_cast<const void*>(pointer(args[5])),static_cast<D3DFORMAT>(args[6]),static_cast<const void*>(pointer(args[7])),static_cast<UINT>(args[8]));}
+            case 60:{*argumentCount=1;HRESULT hr=device->BeginStateBlock();if(SUCCEEDED(hr))stateCache.recording=true;return hr;}
+            default:break;
+            }
+        }else if(method==61){
+            *argumentCount=2;IDirect3DStateBlock9* block=nullptr;
+            HRESULT hr=device->EndStateBlock(args[1]?&block:nullptr);
+            stateCache.recording=false;
+            if(args[1])write(args[1],SUCCEEDED(hr)?wrap(block,Kind::StateBlock):0);
+            return hr;
+        }
+    }
     Object* entry=findObject(args[0]);
     if(!entry||static_cast<uint32_t>(entry->kind)!=kind){
         NFS_RUNTIME_LOG(ANDROID_LOG_ERROR,"NFSU2","Invalid D3D9 COM call object=%08x token=%08x kind=%u method=%u actualKind=%u",args[0],token,kind,method,
@@ -212,6 +344,14 @@ uint32_t dispatchGuestD3D9(uint32_t token,const uint32_t* args,uint32_t* argumen
         throw std::runtime_error("Invalid guest D3D9 COM object");
     }
     auto object=entry->native;
+    // Textures, cubes and buffers own exactly one native reference while the
+    // guest wrapper is alive, so the game's per-draw AddRef/Release pairs stay
+    // in the wrapper (they were among the costliest bridge methods in races).
+    const bool guestCounted=guestCountedKind(entry->kind);
+    if(guestCounted){
+        if(method==1){*argumentCount=1;if(!entry->references)object->AddRef();return ++entry->references;}
+        if(method==2&&entry->references>1){*argumentCount=1;return --entry->references;}
+    }
     // Android may replace ANativeWindow after backgrounding, even at the same
     // pointer address. Override the destination with this surface generation so
     // DXVK recreates its presenter while keeping the game's device/resources.
@@ -280,7 +420,9 @@ uint32_t dispatchGuestD3D9(uint32_t token,const uint32_t* args,uint32_t* argumen
             D3DPRESENT_PARAMETERS parameters{};parameters.BackBufferWidth=p[0];parameters.BackBufferHeight=p[1];parameters.BackBufferFormat=static_cast<D3DFORMAT>(p[2]);parameters.BackBufferCount=hostBackBufferCount(p[3]);
             parameters.MultiSampleType=static_cast<D3DMULTISAMPLE_TYPE>(p[4]);parameters.MultiSampleQuality=p[5];parameters.SwapEffect=static_cast<D3DSWAPEFFECT>(p[6]);parameters.hDeviceWindow=window;
             parameters.Windowed=p[8];parameters.EnableAutoDepthStencil=p[9];parameters.AutoDepthStencilFormat=static_cast<D3DFORMAT>(p[10]);parameters.Flags=p[11];parameters.FullScreen_RefreshRateInHz=p[12];parameters.PresentationInterval=D3DPRESENT_INTERVAL_IMMEDIATE;
-            IDirect3DDevice9* device=nullptr;HRESULT status=d3d->CreateDevice(args[1],static_cast<D3DDEVTYPE>(args[2]),window,args[4],&parameters,&device);
+            // Guest D3D9 calls are serialized by the guest machine lock, so DXVK's
+            // per-call device mutex only costs time on ~60k calls per race frame.
+            IDirect3DDevice9* device=nullptr;HRESULT status=d3d->CreateDevice(args[1],static_cast<D3DDEVTYPE>(args[2]),window,args[4]&~DWORD(D3DCREATE_MULTITHREADED),&parameters,&device);
             NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","D3D9 backbuffer %ux%u CreateDevice result=%08x",parameters.BackBufferWidth,parameters.BackBufferHeight,uint32_t(status));
             // Without a device the game carries on and faults later in its own
             // code (PowerVR GE8322 reports): after its retry also fails, stop
@@ -306,6 +448,7 @@ uint32_t dispatchGuestD3D9(uint32_t token,const uint32_t* args,uint32_t* argumen
                     if(!attempt)std::this_thread::sleep_for(std::chrono::milliseconds(100));}
             }
             deviceResetPending=status==D3DERR_DEVICELOST;
+            stateCache.invalidateAll(device,args[0]);
             NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","D3D9 Reset backbuffer %ux%u result=%08x",p.BackBufferWidth,p.BackBufferHeight,uint32_t(status));return status;}
         case 23:{*argumentCount=9;if(args[8])throw std::runtime_error("Shared texture handle pending");if(!args[7])return D3DERR_INVALIDCALL;
             auto original=static_cast<D3DFORMAT>(args[5]),format=nativeTextureFormat(device,original,args[4],D3DRTYPE_TEXTURE);IDirect3DTexture9* texture=nullptr;
@@ -339,6 +482,7 @@ uint32_t dispatchGuestD3D9(uint32_t token,const uint32_t* args,uint32_t* argumen
     if(kind==6||kind==7){
         if(method==11){*argumentCount=5;return kind==6?lockBuffer<IDirect3DVertexBuffer9,D3DVERTEXBUFFER_DESC>(args[0],args[1],args[2],args[3],args[4]):lockBuffer<IDirect3DIndexBuffer9,D3DINDEXBUFFER_DESC>(args[0],args[1],args[2],args[3],args[4]);}
         if(method==12){*argumentCount=1;copyLockBack(args[0],0);HRESULT status=kind==6?static_cast<IDirect3DVertexBuffer9*>(object)->Unlock():static_cast<IDirect3DIndexBuffer9*>(object)->Unlock();releaseLock(args[0],0);return status;}}
+    if(kind==11&&method==5){*argumentCount=1;HRESULT status=static_cast<IDirect3DStateBlock9*>(object)->Apply();stateCache.invalidateAll(stateCache.device,stateCache.deviceGuest);return status;}
 #include "d3d9_resource_methods.inc"
     throw std::runtime_error("D3D9 guest method pending: kind="+std::to_string(kind)+" slot="+std::to_string(method));
 }
