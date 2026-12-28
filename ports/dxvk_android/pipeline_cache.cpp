@@ -17,6 +17,11 @@
 #include <iterator>
 #include <thread>
 #include <vector>
+#ifdef __ANDROID__
+#include <sched.h>
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
 
 namespace dxvk {
 
@@ -105,6 +110,18 @@ namespace dxvk {
   // Android ends the process without running destructors: save whenever the
   // cache grew, every few seconds while the game creates pipelines.
   void DxvkPipelineCache::run() {
+#ifdef __ANDROID__
+    setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), 10);
+    long count = sysconf(_SC_NPROCESSORS_CONF);
+    if (count > 0) {
+      cpu_set_t all;
+      CPU_ZERO(&all);
+      long limit = count < CPU_SETSIZE ? count : CPU_SETSIZE;
+      for (long cpu = 0; cpu < limit; ++cpu)
+        CPU_SET(cpu, &all);
+      sched_setaffinity(0, sizeof(all), &all);
+    }
+#endif
     std::unique_lock<std::mutex> lock(m_mutex);
     while (!m_stop) {
       m_signal.wait_for(lock, std::chrono::seconds(15));

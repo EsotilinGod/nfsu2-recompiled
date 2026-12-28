@@ -184,7 +184,21 @@ void yieldGuestMachine(unsigned milliseconds=0,std::chrono::steady_clock::time_p
     if(!machineLease||!machineLease->owns_lock())throw GuestStop("Guest scheduler ownership missing");
     {auto& trace=currentTrace();trace.func=g_cur_func;trace.esp=g_esp;}
     State saved;saved.save();machineLease->unlock();
-    if(deadline!=std::chrono::steady_clock::time_point{})std::this_thread::sleep_until(deadline);
+    if(deadline!=std::chrono::steady_clock::time_point{}){
+        const auto sleepTarget=deadline-std::chrono::microseconds(1500);
+        if(std::chrono::steady_clock::now()<sleepTarget)
+            std::this_thread::sleep_until(sleepTarget);
+        const auto yieldTarget=deadline-std::chrono::microseconds(150);
+        while(!stopRequested.load(std::memory_order_relaxed)&&std::chrono::steady_clock::now()<yieldTarget)
+            std::this_thread::yield();
+        while(!stopRequested.load(std::memory_order_relaxed)&&std::chrono::steady_clock::now()<deadline){
+#if defined(__aarch64__)||defined(__arm__)
+            __asm__ __volatile__("yield");
+#elif defined(__x86_64__)||defined(__i386__)
+            __builtin_ia32_pause();
+#endif
+        }
+    }
     else if(milliseconds)std::this_thread::sleep_for(std::chrono::milliseconds(milliseconds));else std::this_thread::yield();
     machineLease->lock();saved.load();
 }

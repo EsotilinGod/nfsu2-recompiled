@@ -75,7 +75,9 @@ class FrameWorkHint {
     using Manager=struct APerformanceHintManager;
     using Session=struct APerformanceHintSession;
     int (*report_)(Session*,int64_t)=nullptr;
+    int (*updateTarget_)(Session*,int64_t)=nullptr;
     Session* session_=nullptr;
+    int64_t lastTarget_=0;
     bool tried_=false;
 public:
     void reportFrame(int64_t workNanoseconds,int64_t targetNanoseconds){
@@ -85,10 +87,15 @@ public:
             auto getManager=library?reinterpret_cast<Manager*(*)()>(dlsym(library,"APerformanceHint_getManager")):nullptr;
             auto create=library?reinterpret_cast<Session*(*)(Manager*,const int32_t*,size_t,int64_t)>(dlsym(library,"APerformanceHint_createSession")):nullptr;
             report_=library?reinterpret_cast<int(*)(Session*,int64_t)>(dlsym(library,"APerformanceHint_reportActualWorkDuration")):nullptr;
+            updateTarget_=library?reinterpret_cast<int(*)(Session*,int64_t)>(dlsym(library,"APerformanceHint_updateTargetWorkDuration")):nullptr;
             int32_t self=gettid();
             Manager* manager=getManager?getManager():nullptr;
-            if(manager&&create&&report_)session_=create(manager,&self,1,targetNanoseconds);
+            if(manager&&create&&report_){session_=create(manager,&self,1,targetNanoseconds);lastTarget_=targetNanoseconds;}
             NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","ADPF frame hints: %s",session_?"on":"not available");
+        }
+        if(session_&&updateTarget_&&targetNanoseconds>0&&targetNanoseconds!=lastTarget_){
+            updateTarget_(session_,targetNanoseconds);
+            lastTarget_=targetNanoseconds;
         }
         if(session_&&workNanoseconds>0)report_(session_,workNanoseconds);
     }

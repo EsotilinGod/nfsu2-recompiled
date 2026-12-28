@@ -32,14 +32,18 @@ enum class Kind:uint32_t {D3D9=1,Device=2,Texture=3,Cube=4,Surface=5,VertexBuffe
     VertexShader=8,PixelShader=9,Declaration=10,StateBlock=11,Query=12,SwapChain=13,VolumeTexture=14,Volume=15};
 struct Object {IUnknown* native;Kind kind;uint32_t references=1;CompressedView compressed;uint32_t parent=0;uint32_t children=0;};
 std::unordered_map<uint32_t,Object> objects;
-// Nearly every call of a frame targets the same object (the device). Element
-// pointers of an unordered_map survive rehashing; only erasing an object
-// invalidates them, so retireGuestObject/shutdown drop this one-entry cache.
-uint32_t cachedObjectAddress=0;Object* cachedObject=nullptr;
+// Element pointers of an unordered_map survive rehashing; only erasing an object
+// invalidates them, so retireGuestObject/shutdown clear matching slots.
+struct ObjectCacheEntry {uint32_t address=0;Object* object=nullptr;};
+ObjectCacheEntry objectCache[1024]{};
+uint32_t objectCacheSlot(uint32_t address){return ((address>>4)^(address>>14))&1023u;}
+void clearObjectCache(){std::memset(objectCache,0,sizeof(objectCache));}
 Object* findObject(uint32_t address){
-    if(address==cachedObjectAddress&&cachedObject)return cachedObject;
+    if(!address)return nullptr;
+    auto& slot=objectCache[objectCacheSlot(address)];
+    if(slot.address==address&&slot.object)return slot.object;
     auto found=objects.find(address);if(found==objects.end())return nullptr;
-    cachedObjectAddress=address;cachedObject=&found->second;return cachedObject;
+    slot.address=address;slot.object=&found->second;return slot.object;
 }
 std::map<IUnknown*,uint32_t> addresses;
 void* guestBase;
@@ -73,13 +77,14 @@ template<class T>bool kindMatches(Kind kind){
     else return false;
 }
 template<class T>T* nativeObject(uint32_t address){
-    if(!address)return nullptr;auto found=objects.find(address);if(found==objects.end())throw std::runtime_error("Invalid D3D9 resource handle");
-    if(kindMatches<T>(found->second.kind))return static_cast<T*>(found->second.native);
-    auto native=dynamic_cast<T*>(found->second.native);if(!native)throw std::runtime_error("D3D9 resource interface mismatch");return native;
+    if(!address)return nullptr;Object* entry=findObject(address);if(!entry)throw std::runtime_error("Invalid D3D9 resource handle");
+    if(kindMatches<T>(entry->kind))return static_cast<T*>(entry->native);
+    auto native=dynamic_cast<T*>(entry->native);if(!native)throw std::runtime_error("D3D9 resource interface mismatch");return native;
 }
 uint32_t wrapTexture(IDirect3DBaseTexture9* texture){if(!texture)return 0;switch(texture->GetType()){case D3DRTYPE_TEXTURE:return wrap(texture,Kind::Texture);case D3DRTYPE_CUBETEXTURE:return wrap(texture,Kind::Cube);case D3DRTYPE_VOLUMETEXTURE:return wrap(texture,Kind::VolumeTexture);default:throw std::runtime_error("Unknown D3D9 base texture type");}}
 void retireGuestObject(uint32_t address){
-    cachedObjectAddress=0;cachedObject=nullptr;
+    auto& slot=objectCache[objectCacheSlot(address)];
+    if(slot.address==address){slot.address=0;slot.object=nullptr;}
     auto found=objects.find(address);if(found==objects.end())return;
     uint32_t table;std::memcpy(&table,pointer(address),4);
     freeGuest(table);freeGuest(address);addresses.erase(found->second.native);objects.erase(found);
@@ -99,7 +104,7 @@ void retainInitialDepthDescriptor(uint32_t outputAddress,uint32_t surfaceAddress
 }
 float floatValue(uint32_t bits){float value;std::memcpy(&value,&bits,4);return value;}
 uint32_t floatBits(float value){uint32_t bits;std::memcpy(&bits,&value,4);return bits;}
-CompressedView compressionView(uint32_t address){auto found=objects.find(address);return found==objects.end()?CompressedView{}:found->second.compressed;}
+CompressedView compressionView(uint32_t address){Object* entry=findObject(address);return entry?entry->compressed:CompressedView{};}
 // DXVK lets the CPU run at most BackBufferCount+1 frames ahead of the GPU.
 // Fewer back buffers (the game's request is logged) serialise a CPU-heavy frame
 // with its GPU work (Present waited 7-10 ms with the GPU 67% busy). Two
@@ -124,14 +129,21 @@ D3DPRESENT_PARAMETERS presentation(uint32_t address){
 }
 #include "d3d9_locks.inc"
 bool compressedFormat(D3DFORMAT format){return format>=D3DFMT_DXT1&&format<=D3DFMT_DXT5;}
+struct FormatSupportEntry {IDirect3DDevice9* device;D3DFORMAT format;DWORD usage;D3DRESOURCETYPE type;bool supported;};
+std::vector<FormatSupportEntry> formatSupportCache;
 D3DFORMAT nativeTextureFormat(IDirect3DDevice9* device,D3DFORMAT format,DWORD usage,D3DRESOURCETYPE type){
     if(!compressedFormat(format)||(usage&(D3DUSAGE_RENDERTARGET|D3DUSAGE_DEPTHSTENCIL)))return format;
     if(forceCpuTextures.load())return D3DFMT_A8B8G8R8;
+    for(const auto& entry:formatSupportCache)
+        if(entry.device==device&&entry.format==format&&entry.usage==usage&&entry.type==type)
+            return entry.supported?format:D3DFMT_A8B8G8R8;
     IDirect3D9* d3d=nullptr;D3DDEVICE_CREATION_PARAMETERS parameters{};D3DDISPLAYMODE mode{};
     if(FAILED(device->GetDirect3D(&d3d)))return format;
     device->GetCreationParameters(&parameters);d3d->GetAdapterDisplayMode(parameters.AdapterOrdinal,&mode);
     HRESULT supported=d3d->CheckDeviceFormat(parameters.AdapterOrdinal,parameters.DeviceType,mode.Format,usage,type,format);d3d->Release();
-    return SUCCEEDED(supported)?format:D3DFMT_A8B8G8R8;
+    bool ok=SUCCEEDED(supported);
+    formatSupportCache.push_back({device,format,usage,type,ok});
+    return ok?format:D3DFMT_A8B8G8R8;
 }
 void describeOriginal(uint32_t address,D3DSURFACE_DESC* desc){auto view=compressionView(address);if(view.texture&&desc)desc->Format=static_cast<D3DFORMAT>(view.texture->format);}
 }
@@ -152,12 +164,15 @@ void configureD3D9Bridge(void* base,uint32_t (*allocator)(uint32_t),void (*deall
 }
 void shutdownD3D9Bridge(){
     for(auto& lock:resourceLocks)freeGuest(lock.second.guest);resourceLocks.clear();
+    clearLockPool();
+    formatSupportCache.clear();
+    clearObjectCache();
     for(uint32_t kind=15;kind;--kind)for(auto it=objects.begin();it!=objects.end();){
         if(static_cast<uint32_t>(it->second.kind)!=kind){++it;continue;}
         auto object=it->second;for(uint32_t n=0;n<object.references;++n)object.native->Release();
-        cachedObjectAddress=0;cachedObject=nullptr;
         uint32_t table;std::memcpy(&table,pointer(it->first),4);freeGuest(table);freeGuest(it->first);addresses.erase(object.native);it=objects.erase(it);
     }
+    clearObjectCache();
     surfaceRequested=false;surfaceAvailable=false;
 #ifndef __ANDROID__
     if(std::getenv("NFS_D3D9_TEST_DISPLAY")){auto window=hostWindow.load();setD3D9HostWindow(nullptr);dxvkDestroyTestWindow(window);}

@@ -581,6 +581,7 @@ public final class LauncherActivity extends Activity {
                 .putExtra("mods", GameOptions.get(this, GameOptions.MODS).equals("on"))
                 .putExtra("minimapTop", GameOptions.get(this, GameOptions.MINIMAP).equals("top"))
                 .putExtra("backBuffers", Integer.parseInt(GameOptions.get(this, GameOptions.LATENCY)))
+                .putExtra("asyncShaders", GameOptions.get(this, GameOptions.ASYNC_SHADERS).equals("on"))
                 .putExtra("cpuTextures", GameOptions.get(this, GameOptions.TEXTURES).equals("cpu"))
                 .putExtra("onlineServer", GameOptions.onlineServer(this))
                 .putExtra("driverLoader", loader));

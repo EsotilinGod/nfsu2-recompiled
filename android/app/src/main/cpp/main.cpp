@@ -364,6 +364,9 @@ extern "C" JNIEXPORT void JNICALL Java_com_nfsu2_androidevolved_GameActivity_nat
     if(enabled==JNI_TRUE)setenv("DXVK_HUD","devinfo,fps,frametimes,gpuload,drawcalls,memory,compiler",1);
     else unsetenv("DXVK_HUD");
 }
+extern "C" JNIEXPORT void JNICALL Java_com_nfsu2_androidevolved_GameActivity_nativeAsyncShaders(JNIEnv*,jclass,jboolean enabled){
+    setenv("DXVK_ASYNC",enabled==JNI_TRUE?"1":"0",1);
+}
 // A driver imported in the launcher replaces the system one for DXVK. The bootstrap
 // renderer, which links the system loader, is then skipped so one process never
 // drives the GPU through two Vulkan drivers.

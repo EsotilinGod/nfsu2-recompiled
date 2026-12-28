@@ -68,11 +68,13 @@ public:
     void commit(uint32_t va, uint64_t bytes) {
         if (!bytes) throw std::invalid_argument("Empty guest commit");
         address(va, bytes);
-        const uint64_t page = static_cast<uint64_t>(sysconf(_SC_PAGESIZE));
+        const uint64_t page = page_;
         const uint64_t start = uint64_t(va) / page * page;
         const uint64_t end = (uint64_t(va) + bytes + page - 1) / page * page;
         // Keep page zero inaccessible to diagnose guest null pointers.
         if (!start) throw std::invalid_argument("Guest null page cannot be committed");
+        auto fast = committed_.upper_bound(start);
+        if (fast != committed_.begin() && std::prev(fast)->second >= end) return;
         // Heap blocks share host pages. Committing a neighboring block must
         // preserve protections already applied to an existing page.
         uint64_t cursor=start;auto existing=committed_.upper_bound(start);

@@ -21,12 +21,14 @@ final class GameOptions {
     }
 
     static final String RESOLUTION = "resolution", FPS = "fps", FPS_HUD = "fps_hud", WIDESCREEN = "widescreen",
-            LATENCY = "latency", TEXTURES = "textures", MINIMAP = "minimap", LANGUAGE = "language", MODS = "mods";
+            LATENCY = "latency", TEXTURES = "textures", ASYNC_SHADERS = "async_shaders", MINIMAP = "minimap",
+            LANGUAGE = "language", MODS = "mods";
 
     static final Option[] ALL = {
             new Option(RESOLUTION, "Resolución interna", "75",
-                    new String[] {"100", "75", "50", "720"},
-                    new String[] {"Nativa · máxima calidad", "75% · equilibrada", "50% · máximo rendimiento",
+                    new String[] {"100", "75", "60", "50", "720"},
+                    new String[] {"Nativa · máxima calidad", "75% · equilibrada",
+                            "60% · fluida (recomendada en 20:9)", "50% · máximo rendimiento",
                             "1280×720 · 16:9"}),
             new Option(FPS, "Límite de FPS", "120",
                     new String[] {"30", "60", "90", "120", "0"},
@@ -42,8 +44,12 @@ final class GameOptions {
                     new String[] {"top", "bottom"},
                     new String[] {"Arriba a la izquierda", "Abajo a la izquierda (original)"}),
             new Option(LATENCY, "Sincronía CPU/GPU", "2",
-                    new String[] {"2", "1"},
-                    new String[] {"Rendimiento · CPU y GPU en paralelo", "Baja latencia · menos FPS"}),
+                    new String[] {"3", "2", "1"},
+                    new String[] {"Triple buffer · FPS más estables", "Rendimiento · CPU y GPU en paralelo",
+                            "Baja latencia · menos FPS"}),
+            new Option(ASYNC_SHADERS, "Shaders asíncronos", "on",
+                    new String[] {"on", "off"},
+                    new String[] {"Activados · sin tirones al cargar", "Desactivados · compilación síncrona"}),
             new Option(TEXTURES, "Texturas comprimidas", "auto",
                     new String[] {"auto", "cpu"},
                     new String[] {"Automático · GPU si las soporta", "Convertir en CPU · compatibilidad"}),

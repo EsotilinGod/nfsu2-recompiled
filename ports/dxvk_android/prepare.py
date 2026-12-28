@@ -173,4 +173,276 @@ replace("src/dxvk/dxvk_image.cpp",
 replace("src/dxvk/dxvk_image.cpp",
         "    info.pNext                 = &formatList;\n",
         "    info.pNext                 = (g_dxvkImageFormatList && createInfo.viewFormatCount > 0) ? &formatList : nullptr;\n")
+# Async graphics pipeline compilation (DXVK_ASYNC, enabled by default) and
+# Android compiler thread capping/priority/affinity tuning to prevent hitches
+# while entering new areas and keep background compilers off the 4 big cores.
+shutil.copy2(pathlib.Path(__file__).parent / "async_compiler.h", args.output / "src/dxvk/dxvk_async_compiler.h")
+replace("src/dxvk/dxvk_graphics.h",
+        """    VkPipeline pipeline() const {
+      return m_pipeline;
+    }""",
+        """    VkPipeline pipeline() const {
+      return m_pipeline;
+    }
+
+    void setPipeline(VkPipeline pipe) {
+      m_pipeline = pipe;
+    }""")
+replace("src/dxvk/dxvk_graphics.h",
+        """    void compilePipeline(
+      const DxvkGraphicsPipelineStateInfo&    state,
+      const DxvkRenderPass*                   renderPass);""",
+        """    void compilePipeline(
+      const DxvkGraphicsPipelineStateInfo&    state,
+      const DxvkRenderPass*                   renderPass);
+
+    void compilePipelineAsync(
+      const DxvkGraphicsPipelineStateInfo&    state,
+      const DxvkRenderPass*                   renderPass);""")
+replace("src/dxvk/dxvk_pipemanager.h",
+        '#include "dxvk_graphics.h"\n',
+        '#include <memory>\n#include "dxvk_graphics.h"\n#include "dxvk_async_compiler.h"\n')
+replace("src/dxvk/dxvk_pipemanager.h",
+        """    std::unordered_map<
+      DxvkGraphicsPipelineShaders,
+      DxvkGraphicsPipeline,
+      DxvkHash, DxvkEq> m_graphicsPipelines;""",
+        """    std::unordered_map<
+      DxvkGraphicsPipelineShaders,
+      DxvkGraphicsPipeline,
+      DxvkHash, DxvkEq> m_graphicsPipelines;
+
+    std::unique_ptr<DxvkAsyncCompiler> m_asyncCompiler;""")
+replace("src/dxvk/dxvk_pipemanager.cpp",
+        """    if (useStateCache != "0" && device->config().enableStateCache)
+      m_stateCache = new DxvkStateCache(device, this, passManager);
+  }""",
+        """    if (useStateCache != "0" && device->config().enableStateCache)
+      m_stateCache = new DxvkStateCache(device, this, passManager);
+
+    std::string useAsync = env::getEnvVar("DXVK_ASYNC");
+    if (useAsync != "0") {
+      m_asyncCompiler = std::make_unique<DxvkAsyncCompiler>(2);
+      Logger::info("DXVK: Async graphics pipeline compilation enabled (2 workers)");
+    }
+  }""")
+replace("src/dxvk/dxvk_pipemanager.cpp",
+        """  DxvkPipelineManager::~DxvkPipelineManager() {
+    
+  }""",
+        """  DxvkPipelineManager::~DxvkPipelineManager() {
+    this->stopWorkerThreads();
+  }""")
+replace("src/dxvk/dxvk_pipemanager.cpp",
+        """  bool DxvkPipelineManager::isCompilingShaders() const {
+    return m_stateCache != nullptr
+        && m_stateCache->isCompilingShaders();
+  }
+
+
+  void DxvkPipelineManager::stopWorkerThreads() const {
+    if (m_stateCache != nullptr)
+      m_stateCache->stopWorkerThreads();
+  }""",
+        """  bool DxvkPipelineManager::isCompilingShaders() const {
+    return (m_stateCache != nullptr && m_stateCache->isCompilingShaders())
+        || (m_asyncCompiler != nullptr && m_asyncCompiler->isCompiling());
+  }
+
+
+  void DxvkPipelineManager::stopWorkerThreads() const {
+    if (m_asyncCompiler != nullptr)
+      m_asyncCompiler->stop();
+    if (m_stateCache != nullptr)
+      m_stateCache->stopWorkerThreads();
+  }""")
+replace("src/dxvk/dxvk_graphics.cpp",
+        """  VkPipeline DxvkGraphicsPipeline::getPipelineHandle(
+    const DxvkGraphicsPipelineStateInfo& state,
+    const DxvkRenderPass*                renderPass) {
+    DxvkGraphicsPipelineInstance* instance = nullptr;
+
+    { std::lock_guard<sync::Spinlock> lock(m_mutex);
+    
+      instance = this->findInstance(state, renderPass);
+      
+      if (instance)
+        return instance->pipeline();
+      
+      instance = this->createInstance(state, renderPass);
+    }
+    
+    if (!instance)
+      return VK_NULL_HANDLE;
+
+    this->writePipelineStateToCache(state, renderPass->format());
+    return instance->pipeline();
+  }
+
+
+  void DxvkGraphicsPipeline::compilePipeline(
+    const DxvkGraphicsPipelineStateInfo& state,
+    const DxvkRenderPass*                renderPass) {
+    std::lock_guard<sync::Spinlock> lock(m_mutex);
+
+    if (!this->findInstance(state, renderPass))
+      this->createInstance(state, renderPass);
+  }""",
+        """  VkPipeline DxvkGraphicsPipeline::getPipelineHandle(
+    const DxvkGraphicsPipelineStateInfo& state,
+    const DxvkRenderPass*                renderPass) {
+    bool queueAsync = false;
+
+    { std::lock_guard<sync::Spinlock> lock(m_mutex);
+
+      DxvkGraphicsPipelineInstance* instance = this->findInstance(state, renderPass);
+      if (instance)
+        return instance->pipeline();
+
+      if (!this->validatePipelineState(state))
+        return VK_NULL_HANDLE;
+
+      if (m_pipeMgr->m_asyncCompiler != nullptr
+       && !m_flags.test(DxvkGraphicsPipelineFlag::HasTransformFeedback)
+       && m_pipeMgr->m_device->adapter()->deviceProperties().vendorID != powervr::VendorId) {
+        m_pipelines.emplace_back(state, renderPass, VK_NULL_HANDLE);
+        queueAsync = true;
+      }
+    }
+
+    if (queueAsync) {
+      m_pipeMgr->m_asyncCompiler->queue(this, state, renderPass);
+      return VK_NULL_HANDLE;
+    }
+
+    VkPipeline newPipelineHandle = this->createPipeline(state, renderPass);
+    VkPipeline result = VK_NULL_HANDLE;
+    VkPipeline duplicate = VK_NULL_HANDLE;
+    bool stored = false;
+
+    { std::lock_guard<sync::Spinlock> lock(m_mutex);
+
+      DxvkGraphicsPipelineInstance* instance = this->findInstance(state, renderPass);
+      if (!instance) {
+        m_pipelines.emplace_back(state, renderPass, newPipelineHandle);
+        if (newPipelineHandle != VK_NULL_HANDLE) {
+          m_pipeMgr->m_numGraphicsPipelines += 1;
+          stored = true;
+        }
+        result = newPipelineHandle;
+      } else if (instance->pipeline() == VK_NULL_HANDLE && newPipelineHandle != VK_NULL_HANDLE) {
+        instance->setPipeline(newPipelineHandle);
+        m_pipeMgr->m_numGraphicsPipelines += 1;
+        stored = true;
+        result = newPipelineHandle;
+      } else {
+        duplicate = newPipelineHandle;
+        result = instance->pipeline();
+      }
+    }
+
+    if (duplicate != VK_NULL_HANDLE)
+      this->destroyPipeline(duplicate);
+
+    if (stored)
+      this->writePipelineStateToCache(state, renderPass->format());
+
+    return result;
+  }
+
+
+  void DxvkGraphicsPipeline::compilePipeline(
+    const DxvkGraphicsPipelineStateInfo& state,
+    const DxvkRenderPass*                renderPass) {
+    { std::lock_guard<sync::Spinlock> lock(m_mutex);
+      if (this->findInstance(state, renderPass))
+        return;
+    }
+
+    if (!this->validatePipelineState(state))
+      return;
+
+    VkPipeline newPipelineHandle = this->createPipeline(state, renderPass);
+    if (newPipelineHandle == VK_NULL_HANDLE)
+      return;
+
+    VkPipeline duplicate = VK_NULL_HANDLE;
+    { std::lock_guard<sync::Spinlock> lock(m_mutex);
+      DxvkGraphicsPipelineInstance* instance = this->findInstance(state, renderPass);
+      if (!instance) {
+        m_pipelines.emplace_back(state, renderPass, newPipelineHandle);
+        m_pipeMgr->m_numGraphicsPipelines += 1;
+      } else if (instance->pipeline() == VK_NULL_HANDLE) {
+        instance->setPipeline(newPipelineHandle);
+        m_pipeMgr->m_numGraphicsPipelines += 1;
+      } else {
+        duplicate = newPipelineHandle;
+      }
+    }
+
+    if (duplicate != VK_NULL_HANDLE)
+      this->destroyPipeline(duplicate);
+  }
+
+
+  void DxvkGraphicsPipeline::compilePipelineAsync(
+    const DxvkGraphicsPipelineStateInfo& state,
+    const DxvkRenderPass*                renderPass) {
+    { std::lock_guard<sync::Spinlock> lock(m_mutex);
+      DxvkGraphicsPipelineInstance* instance = this->findInstance(state, renderPass);
+      if (instance && instance->pipeline() != VK_NULL_HANDLE)
+        return;
+    }
+
+    if (!this->validatePipelineState(state))
+      return;
+
+    VkPipeline newPipelineHandle = this->createPipeline(state, renderPass);
+    if (newPipelineHandle == VK_NULL_HANDLE)
+      return;
+
+    VkPipeline duplicate = VK_NULL_HANDLE;
+    bool stored = false;
+    { std::lock_guard<sync::Spinlock> lock(m_mutex);
+      DxvkGraphicsPipelineInstance* instance = this->findInstance(state, renderPass);
+      if (!instance) {
+        m_pipelines.emplace_back(state, renderPass, newPipelineHandle);
+        m_pipeMgr->m_numGraphicsPipelines += 1;
+        stored = true;
+      } else if (instance->pipeline() == VK_NULL_HANDLE) {
+        instance->setPipeline(newPipelineHandle);
+        m_pipeMgr->m_numGraphicsPipelines += 1;
+        stored = true;
+      } else {
+        duplicate = newPipelineHandle;
+      }
+    }
+
+    if (duplicate != VK_NULL_HANDLE)
+      this->destroyPipeline(duplicate);
+
+    if (stored)
+      this->writePipelineStateToCache(state, renderPass->format());
+  }""")
+replace("src/dxvk/dxvk_state_cache.cpp",
+        '#include "dxvk_state_cache.h"\n',
+        '#include "dxvk_state_cache.h"\n#include "dxvk_async_compiler.h"\n')
+replace("src/dxvk/dxvk_state_cache.cpp",
+        """    if (numWorkers <  1) numWorkers =  1;
+    if (numWorkers > 32) numWorkers = 32;
+
+    if (device->config().numCompilerThreads > 0)""",
+        """    if (numWorkers <  1) numWorkers =  1;
+    if (numWorkers > 32) numWorkers = 32;
+#ifdef __ANDROID__
+    if (numWorkers > 2) numWorkers = 2;
+#endif
+
+    if (device->config().numCompilerThreads > 0)""")
+replace("src/dxvk/dxvk_state_cache.cpp",
+        '    env::setThreadName("dxvk-shader");\n',
+        '    env::setThreadName("dxvk-shader");\n    setBackgroundCompilerThreadPriority();\n')
+replace("src/dxvk/dxvk_state_cache.cpp",
+        '    env::setThreadName("dxvk-writer");\n',
+        '    env::setThreadName("dxvk-writer");\n    setBackgroundCompilerThreadPriority();\n')
 (args.output / "ANDROID_PREPARE_SHA256").write_text(hashlib.sha256(pathlib.Path(__file__).read_bytes()).hexdigest() + "\n", encoding="ascii")

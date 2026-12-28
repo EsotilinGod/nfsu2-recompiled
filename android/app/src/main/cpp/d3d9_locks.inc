@@ -1,6 +1,43 @@
-struct ResourceLock {void* native;uint32_t guest,size,pitch,rowBytes,rows,flags;CompressedView compressed{};RECT rectangle{};uint32_t nativePitch{};};
-std::map<uint64_t,ResourceLock> resourceLocks;
+struct ResourceLock {void* native;uint32_t guest,size,capacity,pitch,rowBytes,rows,flags;CompressedView compressed{};RECT rectangle{};uint32_t nativePitch{};};
+std::vector<std::pair<uint64_t,ResourceLock>> resourceLocks;
+struct LockBuffer {uint32_t address,capacity;};
+std::vector<LockBuffer> lockBufferPool;
+constexpr size_t maxLockPoolEntries=8;
+constexpr uint32_t maxLockPoolBufferBytes=4u*1024u*1024u;
 uint64_t lockKey(uint32_t object,uint32_t subresource){return (uint64_t(object)<<32)|subresource;}
+auto findLock(uint64_t key){
+    for(auto it=resourceLocks.begin();it!=resourceLocks.end();++it)if(it->first==key)return it;
+    return resourceLocks.end();
+}
+uint32_t acquireLockBuffer(uint32_t size,uint32_t& outCapacity){
+    uint32_t needed=std::max(size,1u);
+    size_t best=lockBufferPool.size();
+    for(size_t i=0;i<lockBufferPool.size();++i){
+        if(lockBufferPool[i].capacity>=needed&&(best==lockBufferPool.size()||lockBufferPool[i].capacity<lockBufferPool[best].capacity))
+            best=i;
+    }
+    if(best<lockBufferPool.size()){
+        LockBuffer buffer=lockBufferPool[best];
+        lockBufferPool[best]=lockBufferPool.back();
+        lockBufferPool.pop_back();
+        outCapacity=buffer.capacity;
+        return buffer.address;
+    }
+    uint32_t address=allocateGuest(needed);
+    outCapacity=needed;
+    return address;
+}
+void releaseLockBuffer(uint32_t address,uint32_t capacity){
+    if(capacity<=maxLockPoolBufferBytes&&lockBufferPool.size()<maxLockPoolEntries){
+        lockBufferPool.push_back({address,capacity});
+        return;
+    }
+    freeGuest(address);
+}
+[[maybe_unused]] void clearLockPool(){
+    for(const auto& buffer:lockBufferPool)freeGuest(buffer.address);
+    lockBufferPool.clear();
+}
 uint32_t rowBytes(D3DFORMAT format,uint32_t width){
     switch(format){
     case D3DFMT_DXT1:return ((width+3)/4)*8;
@@ -32,56 +69,73 @@ HRESULT lockPixels(uint32_t address,uint32_t subresource,const D3DSURFACE_DESC& 
             throw std::runtime_error("Compressed lock rectangle must follow block boundaries");
         if(native.Pitch<=0||static_cast<uint32_t>(native.Pitch)<static_cast<uint32_t>(region.right-region.left)*4)throw std::runtime_error("Invalid decoded texture pitch");
         uint32_t pitch=texture.pitch(view.level),rows=(region.bottom-region.top+3)/4,bytes=((region.right-region.left+3)/4)*texture.blockBytes();
-        uint32_t temporary=allocateGuest(pitch*rows),offset=(region.top/4)*pitch+(region.left/4)*texture.blockBytes();auto& raw=texture.bytes(view.face,view.level);
-        if(!(flags&D3DLOCK_DISCARD))for(uint32_t row=0;row<rows;++row)std::memcpy(static_cast<uint8_t*>(pointer(temporary))+row*pitch,raw.data()+offset+row*pitch,bytes);
-        resourceLocks.emplace(lockKey(address,subresource),ResourceLock{native.pBits,temporary,pitch*rows,pitch,bytes,rows,flags,view,region,static_cast<uint32_t>(native.Pitch)});
+        uint32_t capacity=0,temporary=acquireLockBuffer(pitch*rows,capacity);
+        uint32_t offset=(region.top/4)*pitch+(region.left/4)*texture.blockBytes();auto& raw=texture.bytes(view.face,view.level);
+        if(!(flags&D3DLOCK_DISCARD)){
+            if(texture.isWritten(view.face,view.level)){
+                for(uint32_t row=0;row<rows;++row)std::memcpy(static_cast<uint8_t*>(pointer(temporary))+row*pitch,raw.data()+offset+row*pitch,bytes);
+            }else{
+                std::memset(pointer(temporary),0,size_t(pitch)*rows);
+            }
+        }
+        resourceLocks.emplace_back(lockKey(address,subresource),ResourceLock{native.pBits,temporary,pitch*rows,capacity,pitch,bytes,rows,flags,view,region,static_cast<uint32_t>(native.Pitch)});
         write(output,pitch);write(output+4,temporary);return D3D_OK;
     }
     uint32_t rows=blockCompressed(desc.Format)?(height+3)/4:height,bytes=rowBytes(desc.Format,width);
     if(native.Pitch<=0||static_cast<uint32_t>(native.Pitch)<bytes||!rows)throw std::runtime_error("Invalid D3D9 lock pitch");
     uint64_t size=uint64_t(native.Pitch)*rows;if(size>0x7fffffff)throw std::runtime_error("D3D9 lock allocation too large");
-    uint32_t temporary=allocateGuest(size);
+    uint32_t capacity=0,temporary=acquireLockBuffer(static_cast<uint32_t>(size),capacity);
     if(!(flags&D3DLOCK_DISCARD))for(uint32_t row=0;row<rows;++row)std::memcpy(static_cast<uint8_t*>(pointer(temporary))+row*native.Pitch,static_cast<const uint8_t*>(native.pBits)+row*native.Pitch,bytes);
-    resourceLocks.emplace(lockKey(address,subresource),ResourceLock{native.pBits,temporary,static_cast<uint32_t>(size),static_cast<uint32_t>(native.Pitch),bytes,rows,flags});
+    resourceLocks.emplace_back(lockKey(address,subresource),ResourceLock{native.pBits,temporary,static_cast<uint32_t>(size),capacity,static_cast<uint32_t>(native.Pitch),bytes,rows,flags});
     write(output,native.Pitch);write(output+4,temporary);return D3D_OK;
 }
 void copyLockBack(uint32_t address,uint32_t subresource){
-    auto lock=resourceLocks.find(lockKey(address,subresource));if(lock==resourceLocks.end())throw std::runtime_error("D3D9 unlock without guest lock");
+    auto lock=findLock(lockKey(address,subresource));if(lock==resourceLocks.end())throw std::runtime_error("D3D9 unlock without guest lock");
     auto& data=lock->second;if(!(data.flags&D3DLOCK_READONLY))for(uint32_t row=0;row<data.rows;++row)
         if(!data.compressed.texture)std::memcpy(static_cast<uint8_t*>(data.native)+row*data.pitch,static_cast<const uint8_t*>(pointer(data.guest))+row*data.pitch,data.rowBytes);
     if(data.compressed.texture&&!(data.flags&D3DLOCK_READONLY)){
         auto& texture=*data.compressed.texture;auto& raw=texture.bytes(data.compressed.face,data.compressed.level);
         uint32_t offset=(data.rectangle.top/4)*data.pitch+(data.rectangle.left/4)*texture.blockBytes();
         for(uint32_t row=0;row<data.rows;++row)std::memcpy(raw.data()+offset+row*data.pitch,static_cast<const uint8_t*>(pointer(data.guest))+row*data.pitch,data.rowBytes);
+        texture.markWritten(data.compressed.face,data.compressed.level);
         uint32_t width=texture.mipWidth(data.compressed.level),height=texture.mipHeight(data.compressed.level);
-        auto pixels=decodeDXT(texture.mode(),width,height,raw.data(),raw.size());
-        for(int32_t row=0;row<data.rectangle.bottom-data.rectangle.top;++row)
-            std::memcpy(static_cast<uint8_t*>(data.native)+row*data.nativePitch,pixels.data()+((size_t(data.rectangle.top)+row)*width+data.rectangle.left)*4,(data.rectangle.right-data.rectangle.left)*4);
+        decodeDXTRegion(texture.mode(),width,height,raw.data(),raw.size(),
+            static_cast<uint32_t>(data.rectangle.left),static_cast<uint32_t>(data.rectangle.top),
+            static_cast<uint32_t>(data.rectangle.right-data.rectangle.left),
+            static_cast<uint32_t>(data.rectangle.bottom-data.rectangle.top),
+            static_cast<uint8_t*>(data.native),data.nativePitch);
     }
 }
-void releaseLock(uint32_t address,uint32_t subresource){auto lock=resourceLocks.find(lockKey(address,subresource));if(lock!=resourceLocks.end()){freeGuest(lock->second.guest);resourceLocks.erase(lock);}}
+void releaseLock(uint32_t address,uint32_t subresource){
+    auto lock=findLock(lockKey(address,subresource));
+    if(lock!=resourceLocks.end()){
+        releaseLockBuffer(lock->second.guest,lock->second.capacity);
+        *lock=std::move(resourceLocks.back());
+        resourceLocks.pop_back();
+    }
+}
 HRESULT lockTexture(uint32_t address,uint32_t level,uint32_t output,const RECT* rect,uint32_t flags){
-    if(!output||resourceLocks.count(lockKey(address,level)))return D3DERR_INVALIDCALL;
+    if(!output||findLock(lockKey(address,level))!=resourceLocks.end())return D3DERR_INVALIDCALL;
     auto texture=nativeObject<IDirect3DTexture9>(address);D3DSURFACE_DESC desc{};HRESULT status=texture->GetLevelDesc(level,&desc);if(FAILED(status))return status;
     D3DLOCKED_RECT lock{};status=texture->LockRect(level,&lock,rect,flags);if(FAILED(status))return status;
     return lockPixels(address,level,desc,lock,rect,flags,output);
 }
 HRESULT lockCube(uint32_t address,uint32_t face,uint32_t level,uint32_t output,const RECT* rect,uint32_t flags){
-    uint32_t subresource=face*32+level;if(!output||resourceLocks.count(lockKey(address,subresource)))return D3DERR_INVALIDCALL;
+    uint32_t subresource=face*32+level;if(!output||findLock(lockKey(address,subresource))!=resourceLocks.end())return D3DERR_INVALIDCALL;
     auto texture=nativeObject<IDirect3DCubeTexture9>(address);D3DSURFACE_DESC desc{};HRESULT status=texture->GetLevelDesc(level,&desc);if(FAILED(status))return status;
     D3DLOCKED_RECT lock{};status=texture->LockRect(static_cast<D3DCUBEMAP_FACES>(face),level,&lock,rect,flags);if(FAILED(status))return status;
     return lockPixels(address,subresource,desc,lock,rect,flags,output);
 }
 HRESULT lockSurface(uint32_t address,uint32_t output,const RECT* rect,uint32_t flags){
-    if(!output||resourceLocks.count(lockKey(address,0)))return D3DERR_INVALIDCALL;
+    if(!output||findLock(lockKey(address,0))!=resourceLocks.end())return D3DERR_INVALIDCALL;
     auto surface=nativeObject<IDirect3DSurface9>(address);D3DSURFACE_DESC desc{};HRESULT status=surface->GetDesc(&desc);if(FAILED(status))return status;
     D3DLOCKED_RECT lock{};status=surface->LockRect(&lock,rect,flags);if(FAILED(status))return status;return lockPixels(address,0,desc,lock,rect,flags,output);
 }
 template<class Buffer,class Desc>HRESULT lockBuffer(uint32_t address,uint32_t offset,uint32_t size,uint32_t output,uint32_t flags){
-    if(!output||resourceLocks.count(lockKey(address,0)))return D3DERR_INVALIDCALL;
+    if(!output||findLock(lockKey(address,0))!=resourceLocks.end())return D3DERR_INVALIDCALL;
     auto buffer=nativeObject<Buffer>(address);Desc desc{};HRESULT status=buffer->GetDesc(&desc);if(FAILED(status))return status;
     void* native=nullptr;status=buffer->Lock(offset,size,&native,flags);if(FAILED(status))return status;
-    if(!size)size=desc.Size-offset;uint32_t temporary=allocateGuest(size);
+    if(!size)size=desc.Size-offset;uint32_t capacity=0,temporary=acquireLockBuffer(size,capacity);
     if(!(flags&D3DLOCK_DISCARD))std::memcpy(pointer(temporary),native,size);
-    resourceLocks.emplace(lockKey(address,0),ResourceLock{native,temporary,size,size,size,1,flags});write(output,temporary);return D3D_OK;
+    resourceLocks.emplace_back(lockKey(address,0),ResourceLock{native,temporary,size,capacity,size,size,1,flags});write(output,temporary);return D3D_OK;
 }

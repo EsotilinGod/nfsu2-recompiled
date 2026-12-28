@@ -152,6 +152,7 @@ public final class GameActivity extends NativeActivity {
     private static native void nativeFrameLimit(int framesPerSecond);
     private static native long nativeFrameStats();
     private static native void nativeDxvkHud(boolean enabled);
+    private static native void nativeAsyncShaders(boolean enabled);
     private static native void nativeWidescreen(boolean enabled);
     private static native void nativeMods(boolean enabled);
     private static native void nativeOnlineServer(String host);
@@ -264,6 +265,7 @@ public final class GameActivity extends NativeActivity {
         nativeOnlineServer(GameOptions.validServer(server) ? server : GameOptions.onlineServer(this));
         nativeMinimapTop(launch.getBooleanExtra("minimapTop", GameOptions.get(this, GameOptions.MINIMAP).equals("top")));
         nativeBackBuffers(launch.getIntExtra("backBuffers", Integer.parseInt(GameOptions.get(this, GameOptions.LATENCY))));
+        nativeAsyncShaders(launch.getBooleanExtra("asyncShaders", GameOptions.get(this, GameOptions.ASYNC_SHADERS).equals("on")));
         nativeCpuTextures(launch.getBooleanExtra("cpuTextures", GameOptions.get(this, GameOptions.TEXTURES).equals("cpu")));
         String[] loader = launch.getStringArrayExtra("driverLoader");
         if (loader == null || loader.length != 4) loader = GpuDrivers.loaderArguments(this);
