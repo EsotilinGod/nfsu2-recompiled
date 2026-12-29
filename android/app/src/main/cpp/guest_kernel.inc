@@ -5,8 +5,8 @@ uint32_t processErrorMode{};
 void setErrorMode(){uint32_t old=processErrorMode;processErrorMode=arg(0);ret(old,1);}
 std::array<bool,1088> tlsUsed{};
 thread_local std::array<uint32_t,1088> tlsValues{};
-std::map<uint32_t,std::shared_ptr<std::recursive_mutex>> criticalSections;
-std::map<uint32_t,bool> pendingCriticalDeletes;
+std::unordered_map<uint32_t,std::shared_ptr<std::recursive_mutex>> criticalSections;
+std::unordered_map<uint32_t,bool> pendingCriticalDeletes;
 uint32_t ansiString(const std::string& value) {
     auto address=allocate(static_cast<uint32_t>(value.size()+1));
     std::memcpy(ptr(address,value.size()+1),value.c_str(),value.size()+1); return address;
@@ -51,9 +51,9 @@ void enterCritical() {
     if(!mutex->try_lock()){
         WaitScope scope("EnterCriticalSection",address);
         for(unsigned spins=0;!mutex->try_lock();++spins){checkGuestProgress();yieldGuestMachine(spins<64?0:1);}
+        cs=criticalSections.find(address);
+        if(cs==criticalSections.end()||cs->second!=mutex){mutex->unlock();throw GuestStop("Critical section deleted while waiting");}
     }
-    cs=criticalSections.find(address);
-    if(cs==criticalSections.end()||cs->second!=mutex){mutex->unlock();throw GuestStop("Critical section deleted while waiting");}
     auto count=read32(address+8)+1; write32(address+8,count); write32(address+4,count-1); write32(address+12,guestThreadId);
     if(count==1)currentTrace().hold(address);
     ret(0,1);

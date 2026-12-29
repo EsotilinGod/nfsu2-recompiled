@@ -260,7 +260,7 @@ void checkGuestProgress() {
     else if(gap>std::chrono::microseconds(200)&&interval>64u)interval/=2;
     progressBudget=static_cast<int32_t>(interval);
     if(now>bootDeadline)throw GuestStop("CRT bring-up time budget reached at "+hex(g_cur_func));
-    auto slice=renderThread?std::chrono::microseconds(6000):std::chrono::microseconds(500);
+    auto slice=renderThread?std::chrono::microseconds(15000):std::chrono::microseconds(350);
     if(currentTrace().holding)slice+=std::chrono::microseconds(300);
     if(now-machine.acquired>=slice&&machine.hasWaiters()){
         yieldGuestMachine();
@@ -344,54 +344,127 @@ uint32_t d3dToken{};
 void direct3DCreate(){ret(createGuestD3D9(arg(0)),1);}
 void freeD3DGuest(uint32_t address){heaps->free(GuestHeaps::process,address);}
 void serviceGuestSound();
-void d3dDispatch(){
+namespace {
+uint64_t d3dBridgeCalls = 0;
+uint64_t d3dFastHits = 0;
+std::chrono::nanoseconds d3dBridgeTime{};
+std::chrono::nanoseconds d3dPresentTime{};
+std::array<std::chrono::nanoseconds, 4096> d3dMethodTime{};
+
+__attribute__((noinline)) void onD3D9PresentSuccess(uint64_t fastHits) {
+    static FramePacer pacer;
+    auto now = std::chrono::steady_clock::now();
+    // Work since the frame began, without the pacer's wait, for the system's frame hints.
+    static FrameWorkHint frameHint;
+    static std::chrono::steady_clock::time_point frameBegan = now;
+    {
+        unsigned limit = frameLimit.load(std::memory_order_relaxed);
+        frameHint.reportFrame(std::chrono::duration_cast<std::chrono::nanoseconds>(now - frameBegan).count(), 1000000000ll / (limit ? limit : 60));
+    }
+    auto deadline = pacer.deadline(now, frameLimit.load(std::memory_order_relaxed));
+    // The renderer has returned; guest audio/streaming workers can use the
+    // machine while this thread waits. Late frames incur no extra delay.
+    if (!renderThread) { renderThread = watchesForMachine = true; setMachineSpin(machineSpinFor()); }
+    if (deadline > now) yieldGuestMachine(0, deadline);
+    else if (machine.hasWaiters()) {
+        auto before = std::chrono::steady_clock::now();
+        yieldGuestMachine();
+        ++renderYields;
+        renderWait += std::chrono::steady_clock::now() - before;
+    }
+    frameBegan = std::chrono::steady_clock::now();
+    fpsCounter.onPresent(frameBegan);
+    static unsigned frames = 0;
+    static auto since = std::chrono::steady_clock::now();
+    if (++frames == 120) {
+        serviceGuestSound();
+        auto nowLog = std::chrono::steady_clock::now();
+        double seconds = std::chrono::duration<double>(nowLog - since).count();
+        double fastPct = d3dBridgeCalls ? 100.0 * double(fastHits) / double(d3dBridgeCalls) : 0.0;
+        NFS_RUNTIME_LOG(ANDROID_LOG_INFO, "NFSU2", "Guest D3D9 presentation %.1f FPS over %.2f seconds; bridge ~%.2f ms/frame (present %.2f), %.0f calls/frame (fast=%.0f%%)",
+            frames / seconds, seconds, double(d3dBridgeTime.count()) / 1e6 / frames, double(d3dPresentTime.count()) / 1e6 / frames, double(d3dBridgeCalls) / frames, fastPct);
+        std::array<unsigned, 5> top{};
+        for (unsigned slot = 0; slot < 4096u; ++slot)
+            for (unsigned rank = 0; rank < top.size(); ++rank)
+                if (d3dMethodTime[slot] > d3dMethodTime[top[rank]]) {
+                    std::copy_backward(top.begin() + rank, top.end() - 1, top.end());
+                    top[rank] = slot;
+                    break;
+                }
+        char detail[256];
+        int used = 0;
+        for (unsigned slot : top)
+            if (d3dMethodTime[slot].count() > 0 && used < 200)
+                used += std::snprintf(detail + used, sizeof detail - used, " %u.%u=%.2f", slot / 256u, slot % 256u, double(d3dMethodTime[slot].count()) / 1e6 / frames);
+        NFS_RUNTIME_LOG(ANDROID_LOG_INFO, "NFSU2", "Bridge ms/frame by kind.method:%s; render handovers %.1f/frame, waiting %.2f ms/frame, machine turns %.1f/frame",
+            used ? detail : " none", double(renderYields) / frames, double(renderWait.count()) / 1e6 / frames, double(machine.turns - machineTurns) / frames);
+        machineTurns = machine.turns;
+        renderYields = 0;
+        renderWait = std::chrono::nanoseconds{};
+        d3dMethodTime.fill(std::chrono::nanoseconds{});
+        frames = 0;
+        since = nowLog;
+        d3dBridgeTime = d3dPresentTime = std::chrono::nanoseconds{};
+        d3dBridgeCalls = 0;
+        d3dFastHits = 0;
+    }
+}
+
+__attribute__((noinline)) void d3dDispatchSlowOrTimed(uint32_t token, uint64_t sp, bool timed) {
     // The arguments are read in place on the guest stack (one bounds check)
     // instead of copying 128 bytes for each of the ~40k calls of a race frame.
-    const uint32_t* args=static_cast<const uint32_t*>(ptr(g_esp+4,128));uint32_t count=0;uint32_t token=d3dToken;
-    static uint64_t bridgeCalls=0;static std::chrono::nanoseconds bridgeTime{},presentTime{};
+    const uint32_t* args = static_cast<const uint32_t*>(ptr(static_cast<uint32_t>(sp), 128));
+    uint32_t count = 0;
+    std::chrono::steady_clock::time_point bridgeStart;
+    if (timed) bridgeStart = std::chrono::steady_clock::now();
+    uint32_t result = 0;
+    try {
+        if (timed) {
+            if (tryDispatchGuestD3D9Fast(token, args, &count, &result)) ++d3dFastHits;
+            else result = dispatchGuestD3D9Slow(token, args, &count);
+        } else {
+            result = dispatchGuestD3D9Slow(token, args, &count);
+        }
+    } catch (...) {
+        NFS_RUNTIME_LOG(ANDROID_LOG_ERROR, "NFSU2", "D3D9 guest caller=%08x stack=%08x token=%08x self=%08x", g_cur_func, g_esp, token, args[0]);
+        throw;
+    }
+    if (timed) {
+        auto spent = std::chrono::steady_clock::now() - bridgeStart;
+        d3dBridgeTime += token == 0x7e002110u ? spent : spent * 256;
+        d3dPresentTime += token == 0x7e002110u ? spent : std::chrono::nanoseconds{};
+        d3dMethodTime[((token - 0x7e000000u) / 16u) & 4095u] += token == 0x7e002110u ? spent : spent * 256;
+    }
+    if (token == 0x7e002110u) {
+        nfs_widescreen_apply_frame_rate();
+        lastPresentMs = steadyMs();
+        startStallWatch();
+        if (result == 0) onD3D9PresentSuccess(d3dFastHits);
+    }
+    ret(result, count);
+}
+}
+
+void d3dDispatch() {
+    uint64_t sp = uint64_t(g_esp) + 4u;
+    uint32_t token = d3dToken;
     // Time one call in 256 (and every Present) so the statistic does not cost
     // two clock reads on each of the ~40k calls in a race frame.
-    bool timed=(++bridgeCalls&255u)==0||token==0x7e002110u;
-    std::chrono::steady_clock::time_point bridgeStart;if(timed)bridgeStart=std::chrono::steady_clock::now();uint32_t result;
-    try{result=dispatchGuestD3D9(token,args,&count);}catch(...){
-        NFS_RUNTIME_LOG(ANDROID_LOG_ERROR,"NFSU2","D3D9 guest caller=%08x stack=%08x token=%08x self=%08x",g_cur_func,g_esp,token,args[0]);throw;}
-    // Per method (kind*256+method), to name the calls that block the frame.
-    static std::array<std::chrono::nanoseconds,4096> methodTime{};
-    if(timed){auto spent=std::chrono::steady_clock::now()-bridgeStart;bridgeTime+=token==0x7e002110u?spent:spent*256;presentTime+=token==0x7e002110u?spent:std::chrono::nanoseconds{};
-        methodTime[((token-0x7e000000u)/16u)&4095u]+=token==0x7e002110u?spent:spent*256;}
-    if(token==0x7e002110u){nfs_widescreen_apply_frame_rate();lastPresentMs=steadyMs();startStallWatch();}
-    if(token==0x7e002110u&&result==0){
-        static FramePacer pacer;
-        auto now=std::chrono::steady_clock::now();
-        // Work since the frame began, without the pacer's wait, for the system's frame hints.
-        static FrameWorkHint frameHint;static std::chrono::steady_clock::time_point frameBegan=now;
-        {unsigned limit=frameLimit.load(std::memory_order_relaxed);
-         frameHint.reportFrame(std::chrono::duration_cast<std::chrono::nanoseconds>(now-frameBegan).count(),1000000000ll/(limit?limit:60));}
-        auto deadline=pacer.deadline(now,frameLimit.load(std::memory_order_relaxed));
-        // The renderer has returned; guest audio/streaming workers can use the
-        // machine while this thread waits. Late frames incur no extra delay.
-        if(!renderThread){renderThread=watchesForMachine=true;setMachineSpin(machineSpinFor());}
-        if(deadline>now)yieldGuestMachine(0,deadline);
-        else if(machine.hasWaiters()){auto before=std::chrono::steady_clock::now();yieldGuestMachine();++renderYields;renderWait+=std::chrono::steady_clock::now()-before;}
-        frameBegan=std::chrono::steady_clock::now();
-        fpsCounter.onPresent(frameBegan);
-        static unsigned frames=0;static auto since=std::chrono::steady_clock::now();
-        if(++frames==120){serviceGuestSound();auto now=std::chrono::steady_clock::now();double seconds=std::chrono::duration<double>(now-since).count();
-            NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Guest D3D9 presentation %.1f FPS over %.2f seconds; bridge ~%.2f ms/frame (present %.2f), %.0f calls/frame",
-                frames/seconds,seconds,double(bridgeTime.count())/1e6/frames,double(presentTime.count())/1e6/frames,double(bridgeCalls)/frames);
-            std::array<unsigned,5> top{};
-            for(unsigned slot=0;slot<4096u;++slot)for(unsigned rank=0;rank<top.size();++rank)
-                if(methodTime[slot]>methodTime[top[rank]]){std::copy_backward(top.begin()+rank,top.end()-1,top.end());top[rank]=slot;break;}
-            char detail[256];int used=0;
-            for(unsigned slot:top)if(methodTime[slot].count()>0&&used<200)
-                used+=std::snprintf(detail+used,sizeof detail-used," %u.%u=%.2f",slot/256u,slot%256u,double(methodTime[slot].count())/1e6/frames);
-            NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Bridge ms/frame by kind.method:%s; render handovers %.1f/frame, waiting %.2f ms/frame, machine turns %.1f/frame",used?detail:" none",
-                double(renderYields)/frames,double(renderWait.count())/1e6/frames,double(machine.turns-machineTurns)/frames);
-            machineTurns=machine.turns;
-            renderYields=0;renderWait=std::chrono::nanoseconds{};
-            methodTime.fill(std::chrono::nanoseconds{});
-            frames=0;since=now;bridgeTime=presentTime=std::chrono::nanoseconds{};bridgeCalls=0;}
-    }ret(result,count);}
+    if (__builtin_expect(sp > GuestMemory::size - 128u || (++d3dBridgeCalls & 255u) == 0 || token == 0x7e002110u, 0)) {
+        d3dDispatchSlowOrTimed(token, sp, true);
+        return;
+    }
+    const uint32_t* args = reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(memory->base()) + sp);
+    uint32_t count = 0;
+    uint32_t result = 0;
+    if (__builtin_expect(tryDispatchGuestD3D9Fast(token, args, &count, &result), 1)) {
+        ++d3dFastHits;
+        g_eax = result;
+        g_esp = static_cast<uint32_t>(sp + count * 4u);
+        return;
+    }
+    d3dDispatchSlowOrTimed(token, sp, false);
+}
 #endif
 // threadStart: a thread procedure may be stdcall or cdecl; Windows exits the thread right after either.
 uint32_t callGuest(uint32_t va,const uint32_t* args,size_t count,uint32_t cleanup,bool threadStart);
@@ -944,8 +1017,8 @@ extern "C" recomp_func_t recomp_lookup_manual(uint32_t va) {
 }
 namespace {
 struct ICallCacheEntry {uint32_t va=UINT32_MAX;recomp_func_t fn=nullptr;};
-std::array<ICallCacheEntry,512> icallCache{};
-uint32_t icallSlot(uint32_t va){return (va^(va>>9))&511u;}
+std::array<ICallCacheEntry,2048> icallCache{};
+uint32_t icallSlot(uint32_t va){return (va^(va>>11))&2047u;}
 recomp_func_t recomp_resolve_icall_miss(uint32_t va){
     recomp_func_t fn=recomp_lookup_manual(va);
     if(!fn)fn=recomp_lookup(va);

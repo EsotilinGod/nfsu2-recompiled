@@ -37,7 +37,7 @@ std::unordered_map<uint32_t,Object> objects;
 struct ObjectCacheEntry {uint32_t address=0;Object* object=nullptr;};
 ObjectCacheEntry objectCache[1024]{};
 uint32_t objectCacheSlot(uint32_t address){return ((address>>4)^(address>>14))&1023u;}
-void clearObjectCache(){std::memset(objectCache,0,sizeof(objectCache));}
+void clearObjectCache(){std::fill(std::begin(objectCache),std::end(objectCache),ObjectCacheEntry{});}
 Object* findObject(uint32_t address){
     if(!address)return nullptr;
     auto& slot=objectCache[objectCacheSlot(address)];
@@ -102,7 +102,8 @@ uint32_t wrap(IUnknown* native,Kind kind){
     uint32_t count=sizes[static_cast<uint32_t>(kind)];
     uint32_t table=allocateGuest(count*4),object=allocateGuest(4);
     for(uint32_t i=0;i<count;++i)write(table+i*4,methodBase+static_cast<uint32_t>(kind)*4096+i*16);
-    write(object,table);objects.emplace(object,Object{native,kind});addresses.emplace(native,object);
+    write(object,table);auto [inserted,ok]=objects.emplace(object,Object{native,kind});(void)ok;addresses.emplace(native,object);
+    {auto& slot=objectCache[objectCacheSlot(object)];slot.address=object;slot.object=&inserted->second;}
     if(kind==Kind::Device)stateCache.invalidateAll(static_cast<IDirect3DDevice9*>(native),object);
     return object;
 }
@@ -252,7 +253,67 @@ void noteVertexDeclaration(const D3DVERTEXELEMENT9* elements){
 // crash (null dereference, Mali reports); until a Reset succeeds the device reads as
 // lost and needing a reset, which the game handles as on Windows.
 bool deviceResetPending=false;
-uint32_t dispatchGuestD3D9(uint32_t token,const uint32_t* args,uint32_t* argumentCount){
+bool tryDispatchGuestD3D9Fast(uint32_t token,const uint32_t* args,uint32_t* argumentCount,uint32_t* result){
+    uint32_t kind=(token-methodBase)/4096,method=((token-methodBase)%4096)/16;
+    if(__builtin_expect(kind==2&&args[0]==stateCache.deviceGuest&&stateCache.device!=nullptr&&!stateCache.recording,1)){
+        switch(method){
+        case 57:{uint32_t s=args[1],v=args[2];
+            if(__builtin_expect(s<256u&&(s>=D3DRS_ZENABLE||s==0)&&stateCache.renderStateValid[s]&&stateCache.renderState[s]==v,1)){
+                *argumentCount=3;*result=D3D_OK;return true;
+            }
+            return false;}
+        case 69:{uint32_t smp=args[1],type=args[2],v=args[3];
+            if(__builtin_expect(smp<16u&&type>=1u&&type<=13u&&stateCache.samplerStateValid[smp][type]&&stateCache.samplerState[smp][type]==v,1)){
+                *argumentCount=4;*result=D3D_OK;return true;
+            }
+            return false;}
+        case 67:{uint32_t stg=args[1],type=args[2],v=args[3];
+            if(__builtin_expect(stg<8u&&type>=1u&&type<=32u&&stateCache.tssValid[stg][type]&&stateCache.tss[stg][type]==v,1)){
+                *argumentCount=4;*result=D3D_OK;return true;
+            }
+            return false;}
+        case 65:{uint32_t stg=args[1],tex=args[2];
+            if(__builtin_expect(stg<16u&&stateCache.textureValid[stg]&&stateCache.texture[stg]==tex,1)){
+                *argumentCount=3;*result=D3D_OK;return true;
+            }
+            return false;}
+        case 100:{uint32_t st=args[1],vb=args[2],off=args[3],stride=args[4];
+            if(__builtin_expect(st<16u,1)){
+                const auto& c=stateCache.streams[st];
+                if(__builtin_expect(c.valid&&c.vb==vb&&(vb==0||(c.offset==off&&c.stride==stride)),1)){
+                    *argumentCount=5;*result=D3D_OK;return true;
+                }
+            }
+            return false;}
+        case 104:
+            if(__builtin_expect(stateCache.indicesValid&&stateCache.indices==args[1],1)){*argumentCount=2;*result=D3D_OK;return true;}
+            return false;
+        case 87:
+            if(__builtin_expect(stateCache.vertexDeclValid&&stateCache.vertexDecl==args[1],1)){*argumentCount=2;*result=D3D_OK;return true;}
+            return false;
+        case 92:
+            if(__builtin_expect(stateCache.vertexShaderValid&&stateCache.vertexShader==args[1],1)){*argumentCount=2;*result=D3D_OK;return true;}
+            return false;
+        case 107:
+            if(__builtin_expect(stateCache.pixelShaderValid&&stateCache.pixelShader==args[1],1)){*argumentCount=2;*result=D3D_OK;return true;}
+            return false;
+        default:return false;
+        }
+    }
+    if((kind==3||kind==4||kind==6||kind==7)&&(method==1||method==2)){
+        uint32_t addr=args[0];
+        if(__builtin_expect(addr!=0,1)){
+            const auto& slot=objectCache[objectCacheSlot(addr)];
+            if(__builtin_expect(slot.address==addr&&slot.object!=nullptr&&static_cast<uint32_t>(slot.object->kind)==kind,1)){
+                if(method==1&&slot.object->references>0){*argumentCount=1;*result=++slot.object->references;return true;}
+                if(method==2&&slot.object->references>1){*argumentCount=1;*result=--slot.object->references;return true;}
+            }
+        }
+    }
+    return false;
+}
+__attribute__((noinline))
+uint32_t dispatchGuestD3D9Slow(uint32_t token,const uint32_t* args,uint32_t* argumentCount){
     uint32_t kind=(token-methodBase)/4096,method=((token-methodBase)%4096)/16;
     if(__builtin_expect(kind==2&&args[0]==stateCache.deviceGuest&&stateCache.device!=nullptr,1)){
         auto device=stateCache.device;
@@ -485,4 +546,10 @@ uint32_t dispatchGuestD3D9(uint32_t token,const uint32_t* args,uint32_t* argumen
     if(kind==11&&method==5){*argumentCount=1;HRESULT status=static_cast<IDirect3DStateBlock9*>(object)->Apply();stateCache.invalidateAll(stateCache.device,stateCache.deviceGuest);return status;}
 #include "d3d9_resource_methods.inc"
     throw std::runtime_error("D3D9 guest method pending: kind="+std::to_string(kind)+" slot="+std::to_string(method));
+}
+
+uint32_t dispatchGuestD3D9(uint32_t token,const uint32_t* args,uint32_t* argumentCount){
+    uint32_t result=0;
+    if(__builtin_expect(tryDispatchGuestD3D9Fast(token,args,argumentCount,&result),1))return result;
+    return dispatchGuestD3D9Slow(token,args,argumentCount);
 }
