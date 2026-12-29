@@ -282,6 +282,53 @@ void testDeviceStateCache(){
     shutdownD3D9Bridge();
     require(objects.empty()&&addresses.empty()&&stateCache.device==nullptr,"Bridge cleanup after state cache test");
 }
+void testFastDispatchAndManyTextures(){
+    MockDevice dev;
+    uint32_t devH=wrap(&dev,Kind::Device);
+    auto checkFast=[&](uint32_t kind,uint32_t method,std::initializer_list<uint32_t> argList,uint32_t expectedArgc,const char* label){
+        uint32_t args[16]{};uint32_t i=0;for(uint32_t v:argList)args[i++]=v;
+        uint64_t packed=tryDispatchGuestD3D9Fast(methodBase+kind*4096+method*16,args);
+        require(static_cast<int64_t>(packed)<0,label);
+        require(static_cast<uint32_t>(packed)==D3D_OK||kind!=2,label);
+        require((static_cast<uint32_t>(packed>>32)&0x7fffffffu)==expectedArgc*4u,label);
+        return static_cast<uint32_t>(packed);
+    };
+    // Cache miss + hit on SetRenderState.
+    checkFast(2,57,{devH,D3DRS_ZENABLE,1},3,"Fast RS miss");
+    require(dev.renderStateCalls==1,"Fast RS miss did not forward");
+    checkFast(2,57,{devH,D3DRS_ZENABLE,1},3,"Fast RS hit");
+    require(dev.renderStateCalls==1,"Fast RS hit forwarded");
+    // Hot non-cached draw, constant, transform, and viewport methods stay on fast path.
+    checkFast(2,81,{devH,D3DPT_TRIANGLELIST,0,2},4,"Fast DrawPrimitive");
+    checkFast(2,82,{devH,D3DPT_TRIANGLELIST,0,0,4,0,2},7,"Fast DrawIndexedPrimitive");
+    require(dev.dipCalls==1,"Fast DIP did not forward");
+    uint32_t dataVa=allocateGuest(64);
+    checkFast(2,94,{devH,0,dataVa,4},4,"Fast SetVertexShaderConstantF");
+    checkFast(2,109,{devH,0,dataVa,1},4,"Fast SetPixelShaderConstantF");
+    checkFast(2,44,{devH,D3DTS_VIEW,dataVa},3,"Fast SetTransform");
+    checkFast(2,47,{devH,dataVa},2,"Fast SetViewport");
+    freeGuest(dataVa);
+    // 3,000 live wrapped textures: AddRef, SetTexture, Release stay fast (>99% fast hits).
+    constexpr size_t kTextures=3000;
+    std::vector<ParentCountedSurface> natives(kTextures);
+    std::vector<uint32_t> handles(kTextures);
+    for(size_t i=0;i<kTextures;++i){natives[i].refs=1;handles[i]=wrap(&natives[i],Kind::Texture);}
+    uint64_t fastHits=0,total=0;
+    for(size_t i=0;i<kTextures;++i){
+        uint32_t a1[]={handles[i]};
+        uint32_t a2[]={devH,0,handles[i]};
+        uint64_t r1=tryDispatchGuestD3D9Fast(methodBase+3*4096+1*16,a1);
+        uint64_t r2=tryDispatchGuestD3D9Fast(methodBase+2*4096+65*16,a2);
+        uint64_t r3=tryDispatchGuestD3D9Fast(methodBase+3*4096+2*16,a1);
+        fastHits+=(static_cast<int64_t>(r1)<0)+(static_cast<int64_t>(r2)<0)+(static_cast<int64_t>(r3)<0);
+        total+=3;
+        require(natives[i].refs==1,"Guest-counted texture mutated native refcount");
+    }
+    require(fastHits*100>total*99,"Expected >99% fast hits across 3000 textures");
+    require(dev.textureCalls==kTextures,"SetTexture miss forwarding mismatch");
+    shutdownD3D9Bridge();
+    require(objects.empty()&&addresses.empty()&&stateCache.device==nullptr,"Bridge cleanup after 3000-texture test");
+}
 }
 int main(){try {
     configureD3D9Bridge(testMemory.base(),testAllocate,testFree);
@@ -313,9 +360,10 @@ int main(){try {
         "Cube wrapper or delegated face remained after final release");
     testGuestCountedKinds();
     testDeviceStateCache();
+    testFastDispatchAndManyTextures();
     auto modes=androidRenderModes(2340,1080,1170,540);
     require(modes[0].width==584&&modes[0].height==270&&modes[1].width==1170&&modes[1].height==540,"Scaled Android modes differ");
     require(modes[2].width==1754&&modes[2].height==810&&modes[3].width==2340&&modes[3].height==1080,"Native Android modes differ");
     require(modes[4].width==1280&&modes[4].height==720&&modes[5].width==1170&&modes[5].height==540,"Fallback/launch Android modes differ");
-    std::puts("COM lifetime, state cache and Android modes passed: parent counts, guest-counted refcounts, state caching/invalidation, cleanup and scaled/native/launch sizes");return 0;
+    std::puts("COM lifetime, state cache, packed fast path (3000 textures) and Android modes passed");return 0;
 }catch(const std::exception& error){std::fprintf(stderr,"%s\n",error.what());return 1;}}

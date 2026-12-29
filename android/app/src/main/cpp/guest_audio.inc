@@ -30,7 +30,7 @@ aaudio_data_callback_result_t soundCallback(AAudioStream*,void*,void* data,int32
 // render or guest-lock hiccup needed to break the sound on busy low-end
 // phones, and those drivers report no xruns, so the old grow-on-xrun rule
 // never fired. A racing game does not need lower latency than this.
-constexpr int32_t soundTargetMs=40,soundMaximumMs=100;
+constexpr int32_t soundTargetMs=50,soundMaximumMs=100;
 AAudioStream* openSoundStream(aaudio_performance_mode_t mode){
     AAudioStreamBuilder* builder=nullptr;
     if(AAudio_createStreamBuilder(&builder)!=AAUDIO_OK)return nullptr;
@@ -72,7 +72,8 @@ void serviceGuestSound(){
     if(!soundStream)return;
     int32_t xruns=AAudioStream_getXRunCount(soundStream),burst=AAudioStream_getFramesPerBurst(soundStream);
     int32_t size=AAudioStream_getBufferSizeInFrames(soundStream),capacity=AAudioStream_getBufferCapacityInFrames(soundStream);
-    if(xruns>soundLastXruns&&burst>0&&size<soundFrames(soundMaximumMs))
+    uint32_t cbPeak=soundCallbackPeakUs.exchange(0,std::memory_order_relaxed);
+    if((xruns>soundLastXruns||cbPeak>2500u)&&burst>0&&size<soundFrames(soundMaximumMs))
         AAudioStream_setBufferSizeInFrames(soundStream,std::min(size+burst,soundFrames(soundMaximumMs)));
     if(xruns>=0)soundLastXruns=xruns;
     uint64_t clipped;float peak;unsigned active=0;double publishGapMs=0,ringMs=0;
@@ -90,7 +91,7 @@ void serviceGuestSound(){
     NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSMW","Audio mix: active=%u peak=%.4f clipped=%llu",active,double(peak),static_cast<unsigned long long>(clipped));
     NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSMW","Audio health: xruns=%d buffer=%d/%d burst=%d rate=%u callbackPeak=%u us mode=%d",
         xruns,AAudioStream_getBufferSizeInFrames(soundStream),capacity,burst,soundMixer.rate,
-        soundCallbackPeakUs.exchange(0,std::memory_order_relaxed),int(AAudioStream_getPerformanceMode(soundStream)));
+        cbPeak,int(AAudioStream_getPerformanceMode(soundStream)));
 }
 #else
 void serviceGuestSound(){}
@@ -125,6 +126,7 @@ void directSoundCreate(){
     write32(arg(1),createSoundObject(1));ret(0,3);
 }
 void soundDispatch(){
+    if(!renderThread)urgentGuestThread=true;
     uint32_t kind=(soundToken-soundMethodBase)/0x1000,method=((soundToken-soundMethodBase)%0x1000)/16,self=arg(0);
     auto found=soundObjects.find(self);if(found==soundObjects.end()||found->second.kind!=kind)throw GuestStop("Invalid DirectSound object");
     auto& object=found->second;

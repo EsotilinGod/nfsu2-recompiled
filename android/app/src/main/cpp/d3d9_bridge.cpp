@@ -35,8 +35,9 @@ std::unordered_map<uint32_t,Object> objects;
 // Element pointers of an unordered_map survive rehashing; only erasing an object
 // invalidates them, so retireGuestObject/shutdown clear matching slots.
 struct ObjectCacheEntry {uint32_t address=0;Object* object=nullptr;};
-ObjectCacheEntry objectCache[1024]{};
-uint32_t objectCacheSlot(uint32_t address){return ((address>>4)^(address>>14))&1023u;}
+constexpr uint32_t kObjectCacheSize=8192u;
+ObjectCacheEntry objectCache[kObjectCacheSize]{};
+uint32_t objectCacheSlot(uint32_t address){return ((address>>4)*2654435761u)>>19;}
 void clearObjectCache(){std::fill(std::begin(objectCache),std::end(objectCache),ObjectCacheEntry{});}
 Object* findObject(uint32_t address){
     if(!address)return nullptr;
@@ -45,7 +46,7 @@ Object* findObject(uint32_t address){
     auto found=objects.find(address);if(found==objects.end())return nullptr;
     slot.address=address;slot.object=&found->second;return slot.object;
 }
-std::map<IUnknown*,uint32_t> addresses;
+std::unordered_map<IUnknown*,uint32_t> addresses;
 void* guestBase;
 uint32_t (*allocateGuest)(uint32_t);
 void (*freeGuest)(uint32_t);
@@ -126,6 +127,12 @@ template<class T>T* nativeObject(uint32_t address){
     if(!address)return nullptr;Object* entry=findObject(address);if(!entry)throw std::runtime_error("Invalid D3D9 resource handle");
     if(kindMatches<T>(entry->kind))return static_cast<T*>(entry->native);
     auto native=dynamic_cast<T*>(entry->native);if(!native)throw std::runtime_error("D3D9 resource interface mismatch");return native;
+}
+template<class T>bool tryFastNativeObject(uint32_t address,T*& out){
+    if(!address){out=nullptr;return true;}
+    Object* entry=findObject(address);
+    if(entry&&kindMatches<T>(entry->kind)){out=static_cast<T*>(entry->native);return true;}
+    return false;
 }
 uint32_t wrapTexture(IDirect3DBaseTexture9* texture){if(!texture)return 0;switch(texture->GetType()){case D3DRTYPE_TEXTURE:return wrap(texture,Kind::Texture);case D3DRTYPE_CUBETEXTURE:return wrap(texture,Kind::Cube);case D3DRTYPE_VOLUMETEXTURE:return wrap(texture,Kind::VolumeTexture);default:throw std::runtime_error("Unknown D3D9 base texture type");}}
 void retireGuestObject(uint32_t address){
@@ -253,64 +260,107 @@ void noteVertexDeclaration(const D3DVERTEXELEMENT9* elements){
 // crash (null dereference, Mali reports); until a Reset succeeds the device reads as
 // lost and needing a reset, which the game handles as on Windows.
 bool deviceResetPending=false;
-bool tryDispatchGuestD3D9Fast(uint32_t token,const uint32_t* args,uint32_t* argumentCount,uint32_t* result){
+uint64_t tryDispatchGuestD3D9Fast(uint32_t token,const uint32_t* args){
     uint32_t kind=(token-methodBase)/4096,method=((token-methodBase)%4096)/16;
     if(__builtin_expect(kind==2&&args[0]==stateCache.deviceGuest&&stateCache.device!=nullptr&&!stateCache.recording,1)){
+        auto device=stateCache.device;
         switch(method){
         case 57:{uint32_t s=args[1],v=args[2];
-            if(__builtin_expect(s<256u&&(s>=D3DRS_ZENABLE||s==0)&&stateCache.renderStateValid[s]&&stateCache.renderState[s]==v,1)){
-                *argumentCount=3;*result=D3D_OK;return true;
+            if(__builtin_expect(s<256u&&(s>=D3DRS_ZENABLE||s==0),1)){
+                if(__builtin_expect(stateCache.renderStateValid[s]&&stateCache.renderState[s]==v,1))return packD3D9Fast(D3D_OK,3);
+                HRESULT hr=device->SetRenderState(static_cast<D3DRENDERSTATETYPE>(s),static_cast<DWORD>(v));
+                if(SUCCEEDED(hr)){stateCache.renderState[s]=v;stateCache.renderStateValid[s]=1;}
+                return packD3D9Fast(static_cast<uint32_t>(hr),3);
             }
-            return false;}
+            return 0;}
         case 69:{uint32_t smp=args[1],type=args[2],v=args[3];
-            if(__builtin_expect(smp<16u&&type>=1u&&type<=13u&&stateCache.samplerStateValid[smp][type]&&stateCache.samplerState[smp][type]==v,1)){
-                *argumentCount=4;*result=D3D_OK;return true;
+            if(__builtin_expect(smp<16u&&type>=1u&&type<=13u,1)){
+                if(__builtin_expect(stateCache.samplerStateValid[smp][type]&&stateCache.samplerState[smp][type]==v,1))return packD3D9Fast(D3D_OK,4);
+                HRESULT hr=device->SetSamplerState(static_cast<DWORD>(smp),static_cast<D3DSAMPLERSTATETYPE>(type),static_cast<DWORD>(v));
+                if(SUCCEEDED(hr)){stateCache.samplerState[smp][type]=v;stateCache.samplerStateValid[smp][type]=1;}
+                return packD3D9Fast(static_cast<uint32_t>(hr),4);
             }
-            return false;}
+            return 0;}
         case 67:{uint32_t stg=args[1],type=args[2],v=args[3];
-            if(__builtin_expect(stg<8u&&type>=1u&&type<=32u&&stateCache.tssValid[stg][type]&&stateCache.tss[stg][type]==v,1)){
-                *argumentCount=4;*result=D3D_OK;return true;
+            if(__builtin_expect(stg<8u&&type>=1u&&type<=32u,1)){
+                if(__builtin_expect(stateCache.tssValid[stg][type]&&stateCache.tss[stg][type]==v,1))return packD3D9Fast(D3D_OK,4);
+                HRESULT hr=device->SetTextureStageState(static_cast<DWORD>(stg),static_cast<D3DTEXTURESTAGESTATETYPE>(type),static_cast<DWORD>(v));
+                if(SUCCEEDED(hr)){stateCache.tss[stg][type]=v;stateCache.tssValid[stg][type]=1;}
+                return packD3D9Fast(static_cast<uint32_t>(hr),4);
             }
-            return false;}
+            return 0;}
         case 65:{uint32_t stg=args[1],tex=args[2];
-            if(__builtin_expect(stg<16u&&stateCache.textureValid[stg]&&stateCache.texture[stg]==tex,1)){
-                *argumentCount=3;*result=D3D_OK;return true;
+            if(__builtin_expect(stg<16u,1)){
+                if(__builtin_expect(stateCache.textureValid[stg]&&stateCache.texture[stg]==tex,1))return packD3D9Fast(D3D_OK,3);
+                IDirect3DBaseTexture9* obj=nullptr;
+                if(!tryFastNativeObject(tex,obj))return 0;
+                HRESULT hr=device->SetTexture(static_cast<DWORD>(stg),obj);
+                if(SUCCEEDED(hr)){stateCache.texture[stg]=tex;stateCache.textureValid[stg]=1;}
+                return packD3D9Fast(static_cast<uint32_t>(hr),3);
             }
-            return false;}
+            return 0;}
         case 100:{uint32_t st=args[1],vb=args[2],off=args[3],stride=args[4];
             if(__builtin_expect(st<16u,1)){
-                const auto& c=stateCache.streams[st];
-                if(__builtin_expect(c.valid&&c.vb==vb&&(vb==0||(c.offset==off&&c.stride==stride)),1)){
-                    *argumentCount=5;*result=D3D_OK;return true;
-                }
+                auto& c=stateCache.streams[st];
+                if(__builtin_expect(c.valid&&c.vb==vb&&(vb==0||(c.offset==off&&c.stride==stride)),1))return packD3D9Fast(D3D_OK,5);
+                IDirect3DVertexBuffer9* obj=nullptr;
+                if(!tryFastNativeObject(vb,obj))return 0;
+                HRESULT hr=device->SetStreamSource(static_cast<UINT>(st),obj,static_cast<UINT>(off),static_cast<UINT>(stride));
+                if(SUCCEEDED(hr)){c.vb=vb;c.offset=off;c.stride=stride;c.valid=1;}
+                return packD3D9Fast(static_cast<uint32_t>(hr),5);
             }
-            return false;}
-        case 104:
-            if(__builtin_expect(stateCache.indicesValid&&stateCache.indices==args[1],1)){*argumentCount=2;*result=D3D_OK;return true;}
-            return false;
-        case 87:
-            if(__builtin_expect(stateCache.vertexDeclValid&&stateCache.vertexDecl==args[1],1)){*argumentCount=2;*result=D3D_OK;return true;}
-            return false;
-        case 92:
-            if(__builtin_expect(stateCache.vertexShaderValid&&stateCache.vertexShader==args[1],1)){*argumentCount=2;*result=D3D_OK;return true;}
-            return false;
-        case 107:
-            if(__builtin_expect(stateCache.pixelShaderValid&&stateCache.pixelShader==args[1],1)){*argumentCount=2;*result=D3D_OK;return true;}
-            return false;
-        default:return false;
+            return 0;}
+        case 104:{uint32_t ib=args[1];
+            if(__builtin_expect(stateCache.indicesValid&&stateCache.indices==ib,1))return packD3D9Fast(D3D_OK,2);
+            IDirect3DIndexBuffer9* obj=nullptr;
+            if(!tryFastNativeObject(ib,obj))return 0;
+            HRESULT hr=device->SetIndices(obj);
+            if(SUCCEEDED(hr)){stateCache.indices=ib;stateCache.indicesValid=true;}
+            return packD3D9Fast(static_cast<uint32_t>(hr),2);}
+        case 87:{uint32_t decl=args[1];
+            if(__builtin_expect(stateCache.vertexDeclValid&&stateCache.vertexDecl==decl,1))return packD3D9Fast(D3D_OK,2);
+            IDirect3DVertexDeclaration9* obj=nullptr;
+            if(!tryFastNativeObject(decl,obj))return 0;
+            HRESULT hr=device->SetVertexDeclaration(obj);
+            if(SUCCEEDED(hr)){stateCache.vertexDecl=decl;stateCache.vertexDeclValid=true;}
+            return packD3D9Fast(static_cast<uint32_t>(hr),2);}
+        case 92:{uint32_t vs=args[1];
+            if(__builtin_expect(stateCache.vertexShaderValid&&stateCache.vertexShader==vs,1))return packD3D9Fast(D3D_OK,2);
+            IDirect3DVertexShader9* obj=nullptr;
+            if(!tryFastNativeObject(vs,obj))return 0;
+            HRESULT hr=device->SetVertexShader(obj);
+            if(SUCCEEDED(hr)){stateCache.vertexShader=vs;stateCache.vertexShaderValid=true;}
+            return packD3D9Fast(static_cast<uint32_t>(hr),2);}
+        case 107:{uint32_t ps=args[1];
+            if(__builtin_expect(stateCache.pixelShaderValid&&stateCache.pixelShader==ps,1))return packD3D9Fast(D3D_OK,2);
+            IDirect3DPixelShader9* obj=nullptr;
+            if(!tryFastNativeObject(ps,obj))return 0;
+            HRESULT hr=device->SetPixelShader(obj);
+            if(SUCCEEDED(hr)){stateCache.pixelShader=ps;stateCache.pixelShaderValid=true;}
+            return packD3D9Fast(static_cast<uint32_t>(hr),2);}
+        case 81:
+            return packD3D9Fast(static_cast<uint32_t>(device->DrawPrimitive(static_cast<D3DPRIMITIVETYPE>(args[1]),static_cast<UINT>(args[2]),static_cast<UINT>(args[3]))),4);
+        case 82:
+            return packD3D9Fast(static_cast<uint32_t>(device->DrawIndexedPrimitive(static_cast<D3DPRIMITIVETYPE>(args[1]),static_cast<INT>(args[2]),static_cast<UINT>(args[3]),static_cast<UINT>(args[4]),static_cast<UINT>(args[5]),static_cast<UINT>(args[6]))),7);
+        case 94:
+            return packD3D9Fast(static_cast<uint32_t>(device->SetVertexShaderConstantF(static_cast<UINT>(args[1]),static_cast<const float*>(pointer(args[2])),static_cast<UINT>(args[3]))),4);
+        case 109:
+            return packD3D9Fast(static_cast<uint32_t>(device->SetPixelShaderConstantF(static_cast<UINT>(args[1]),static_cast<const float*>(pointer(args[2])),static_cast<UINT>(args[3]))),4);
+        case 44:
+            return packD3D9Fast(static_cast<uint32_t>(device->SetTransform(static_cast<D3DTRANSFORMSTATETYPE>(args[1]),static_cast<const D3DMATRIX*>(pointer(args[2])))),3);
+        case 47:
+            return packD3D9Fast(static_cast<uint32_t>(device->SetViewport(static_cast<const D3DVIEWPORT9*>(pointer(args[1])))),2);
+        default:return 0;
         }
     }
     if((kind==3||kind==4||kind==6||kind==7)&&(method==1||method==2)){
-        uint32_t addr=args[0];
-        if(__builtin_expect(addr!=0,1)){
-            const auto& slot=objectCache[objectCacheSlot(addr)];
-            if(__builtin_expect(slot.address==addr&&slot.object!=nullptr&&static_cast<uint32_t>(slot.object->kind)==kind,1)){
-                if(method==1&&slot.object->references>0){*argumentCount=1;*result=++slot.object->references;return true;}
-                if(method==2&&slot.object->references>1){*argumentCount=1;*result=--slot.object->references;return true;}
-            }
+        Object* obj=findObject(args[0]);
+        if(__builtin_expect(obj!=nullptr&&static_cast<uint32_t>(obj->kind)==kind,1)){
+            if(method==1&&obj->references>0)return packD3D9Fast(++obj->references,1);
+            if(method==2&&obj->references>1)return packD3D9Fast(--obj->references,1);
         }
     }
-    return false;
+    return 0;
 }
 __attribute__((noinline))
 uint32_t dispatchGuestD3D9Slow(uint32_t token,const uint32_t* args,uint32_t* argumentCount){
@@ -549,7 +599,10 @@ uint32_t dispatchGuestD3D9Slow(uint32_t token,const uint32_t* args,uint32_t* arg
 }
 
 uint32_t dispatchGuestD3D9(uint32_t token,const uint32_t* args,uint32_t* argumentCount){
-    uint32_t result=0;
-    if(__builtin_expect(tryDispatchGuestD3D9Fast(token,args,argumentCount,&result),1))return result;
+    uint64_t fast=tryDispatchGuestD3D9Fast(token,args);
+    if(__builtin_expect(static_cast<int64_t>(fast)<0,1)){
+        *argumentCount=(static_cast<uint32_t>(fast>>32)&0x7fffffffu)/4u;
+        return static_cast<uint32_t>(fast);
+    }
     return dispatchGuestD3D9Slow(token,args,argumentCount);
 }

@@ -3,7 +3,7 @@ struct GuestThread {
     pthread_t native{};
     uint32_t id{},handle{},start{},parameter{},stack{},tib{},exitCode=259;
     std::atomic<uint32_t> suspended{0};  // read by the thread itself without the machine
-    int32_t priority=0;
+    std::atomic<int32_t> priority{0};
     bool started=false;
     std::atomic<bool> done{false};
     bool timer=false;
@@ -64,6 +64,8 @@ void* guestThreadEntry(void* context){
     stayOnPerformanceCores();
     insideGuestThread=true;
     auto& thread=*static_cast<GuestThread*>(context);
+    urgentGuestThread=thread.timer;
+    guestThreadPriorityPtr=&thread.priority;
     std::unique_lock<MachineMutex> lease(machine);machineLease=&lease;guestThreadId=thread.id;
     State fresh;fresh.esp=thread.stack+(4u<<20)-64;fresh.fs=thread.tib;fresh.load();
     try {
@@ -80,7 +82,7 @@ void* guestThreadEntry(void* context){
     }catch(const std::exception& error){thread.exitCode=1;guestThreadFault=error.what();}
     heaps->free(GuestHeaps::process,thread.stack);heaps->free(GuestHeaps::process,thread.tib);
     for(auto& value:mutexHandles)if(value.second->owner==thread.id){value.second->owner=0;value.second->depth=0;value.second->abandoned=true;}
-    forgetThreadTrace();thread.done=true;guestSignals.changed();machineLease=nullptr;return nullptr;
+    forgetThreadTrace();guestThreadPriorityPtr=nullptr;urgentGuestThread=false;thread.done=true;guestSignals.changed();machineLease=nullptr;return nullptr;
 }
 void reapGuestThreads(){
     for(auto it=guestThreads.begin();it!=guestThreads.end();){
@@ -113,7 +115,7 @@ void setThreadPriority(){
     if(priority< -2&&priority!= -15){lastError=87;ret(0,2);return;}if(priority>2&&priority!=15){lastError=87;ret(0,2);return;}
     auto thread=threadHandles.find(handle);
     if(thread==threadHandles.end()){lastError=6;ret(0,2);return;}
-    thread->second->priority=priority;ret(1,2);
+    thread->second->priority.store(priority,std::memory_order_relaxed);ret(1,2);
 }
 void threadExitCode(){auto thread=threadHandles.find(arg(0));if(thread==threadHandles.end()){lastError=6;ret(0,2);return;}write32(arg(1),thread->second->exitCode);ret(1,2);}
 void waitThread(){

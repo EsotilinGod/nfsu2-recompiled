@@ -40,6 +40,8 @@ jobs:
           /tmp/fps_counter_test
           clang++ -std=c++17 -O2 -Wall -Wextra -Werror tests/dxt_decode.cpp -o /tmp/dxt_decode_test
           /tmp/dxt_decode_test
+          clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Wno-misleading-indentation tests/guest_file_cache.cpp -o /tmp/guest_file_cache_test
+          /tmp/guest_file_cache_test
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4

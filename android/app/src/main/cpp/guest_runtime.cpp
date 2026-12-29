@@ -260,7 +260,14 @@ void checkGuestProgress() {
     else if(gap>std::chrono::microseconds(200)&&interval>64u)interval/=2;
     progressBudget=static_cast<int32_t>(interval);
     if(now>bootDeadline)throw GuestStop("CRT bring-up time budget reached at "+hex(g_cur_func));
-    auto slice=renderThread?std::chrono::microseconds(15000):std::chrono::microseconds(350);
+    std::chrono::microseconds slice;
+    if (renderThread) {
+        slice = machine.hasUrgentWaiters() ? std::chrono::microseconds(4000) : std::chrono::microseconds(12000);
+    } else if (isUrgentMachineCaller()) {
+        slice = std::chrono::microseconds(1500);
+    } else {
+        slice = std::chrono::microseconds(400);
+    }
     if(currentTrace().holding)slice+=std::chrono::microseconds(300);
     if(now-machine.acquired>=slice&&machine.hasWaiters()){
         yieldGuestMachine();
@@ -344,6 +351,8 @@ uint32_t d3dToken{};
 void direct3DCreate(){ret(createGuestD3D9(arg(0)),1);}
 void freeD3DGuest(uint32_t address){heaps->free(GuestHeaps::process,address);}
 void serviceGuestSound();
+uint64_t takeFileCacheHits();
+uint64_t takeFileCacheMisses();
 namespace {
 uint64_t d3dBridgeCalls = 0;
 uint64_t d3dFastHits = 0;
@@ -381,8 +390,10 @@ __attribute__((noinline)) void onD3D9PresentSuccess(uint64_t fastHits) {
         auto nowLog = std::chrono::steady_clock::now();
         double seconds = std::chrono::duration<double>(nowLog - since).count();
         double fastPct = d3dBridgeCalls ? 100.0 * double(fastHits) / double(d3dBridgeCalls) : 0.0;
-        NFS_RUNTIME_LOG(ANDROID_LOG_INFO, "NFSU2", "Guest D3D9 presentation %.1f FPS over %.2f seconds; bridge ~%.2f ms/frame (present %.2f), %.0f calls/frame (fast=%.0f%%)",
-            frames / seconds, seconds, double(d3dBridgeTime.count()) / 1e6 / frames, double(d3dPresentTime.count()) / 1e6 / frames, double(d3dBridgeCalls) / frames, fastPct);
+        unsigned long long fcHits = static_cast<unsigned long long>(takeFileCacheHits());
+        unsigned long long fcMiss = static_cast<unsigned long long>(takeFileCacheMisses());
+        NFS_RUNTIME_LOG(ANDROID_LOG_INFO, "NFSU2", "Guest D3D9 presentation %.1f FPS over %.2f seconds; bridge ~%.2f ms/frame (present %.2f), %.0f calls/frame (fast=%.0f%%) fcache=%llu/%llu",
+            frames / seconds, seconds, double(d3dBridgeTime.count()) / 1e6 / frames, double(d3dPresentTime.count()) / 1e6 / frames, double(d3dBridgeCalls) / frames, fastPct, fcHits, fcMiss);
         std::array<unsigned, 5> top{};
         for (unsigned slot = 0; slot < 4096u; ++slot)
             for (unsigned rank = 0; rank < top.size(); ++rank)
@@ -420,8 +431,14 @@ __attribute__((noinline)) void d3dDispatchSlowOrTimed(uint32_t token, uint64_t s
     uint32_t result = 0;
     try {
         if (timed) {
-            if (tryDispatchGuestD3D9Fast(token, args, &count, &result)) ++d3dFastHits;
-            else result = dispatchGuestD3D9Slow(token, args, &count);
+            uint64_t fast = tryDispatchGuestD3D9Fast(token, args);
+            if (static_cast<int64_t>(fast) < 0) {
+                ++d3dFastHits;
+                result = static_cast<uint32_t>(fast);
+                count = (static_cast<uint32_t>(fast >> 32) & 0x7fffffffu) / 4u;
+            } else {
+                result = dispatchGuestD3D9Slow(token, args, &count);
+            }
         } else {
             result = dispatchGuestD3D9Slow(token, args, &count);
         }
@@ -454,13 +471,12 @@ void d3dDispatch() {
         d3dDispatchSlowOrTimed(token, sp, true);
         return;
     }
-    const uint32_t* args = reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(memory->base()) + sp);
-    uint32_t count = 0;
-    uint32_t result = 0;
-    if (__builtin_expect(tryDispatchGuestD3D9Fast(token, args, &count, &result), 1)) {
+    const uint32_t* args = reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(g_mem_base) + sp);
+    uint64_t fast = tryDispatchGuestD3D9Fast(token, args);
+    if (__builtin_expect(static_cast<int64_t>(fast) < 0, 1)) {
         ++d3dFastHits;
-        g_eax = result;
-        g_esp = static_cast<uint32_t>(sp + count * 4u);
+        g_eax = static_cast<uint32_t>(fast);
+        g_esp = static_cast<uint32_t>(sp + (static_cast<uint32_t>(fast >> 32) & 0x7fffffffu));
         return;
     }
     d3dDispatchSlowOrTimed(token, sp, false);
@@ -475,6 +491,21 @@ inline uint32_t callGuest(uint32_t va,const std::vector<uint32_t>& args,uint32_t
 #include "guest_threads.inc"
 GameMods gameMods;  // the mods folder (game_mods.h)
 CrashReport crashReport;  // crash_report.h
+#define NFS_HAS_FILE_IO_OUTSIDE_MACHINE 1
+template<class Fn> void runWorkerFileIoOutsideMachine(const char* what, uint32_t handle, Fn&& fn) {
+    if (!renderThread && machineLease && machineLease->owns_lock()) {
+        WaitScope scope(what, handle);
+        { auto& trace = currentTrace(); trace.func = g_cur_func; trace.esp = g_esp; }
+        State saved; saved.save();
+        machineLease->unlock();
+        try { fn(); } catch (...) { machineLease->lock(); saved.load(); progressBudget = 1; throw; }
+        machineLease->lock();
+        saved.load();
+        progressBudget = 1;
+    } else {
+        fn();
+    }
+}
 #include "guest_files.inc"
 #include "guest_kernel.inc"
 #include "guest_input.inc"
@@ -1165,7 +1196,7 @@ std::string connectGuestRuntime(const char* executable) {
         fresh.load();
         NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Entering actual lifted CRT entry %08x",entry);
         uint32_t result=callGuest(entry,{});
-        joinGuestThreads(guard);machineLease=nullptr;shutdownGuestSound();
+        joinGuestThreads(guard);machineLease=nullptr;shutdownGuestSound();shutdownGuestFiles();
 #if defined(__ANDROID__) || defined(NFS_D3D9_BACKEND)
         shutdownD3D9Bridge();
 #endif
@@ -1174,7 +1205,7 @@ std::string connectGuestRuntime(const char* executable) {
     } catch (const std::exception& e) {
         NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"NFSU2","Guest integration boundary: %s",e.what());
         if(!std::strstr(e.what(),"ExitProcess("))crashReport.logFiles();
-        joinGuestThreads(guard);machineLease=nullptr;shutdownGuestSound();
+        joinGuestThreads(guard);machineLease=nullptr;shutdownGuestSound();shutdownGuestFiles();
 #if defined(__ANDROID__) || defined(NFS_D3D9_BACKEND)
         shutdownD3D9Bridge();
 #endif

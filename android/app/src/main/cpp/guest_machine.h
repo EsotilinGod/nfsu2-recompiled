@@ -25,6 +25,11 @@
 
 inline std::atomic<unsigned> machineSpinLimit{0};  // microseconds; 0 = never watch, sleep at once
 inline thread_local bool watchesForMachine=false;  // the drawing thread only
+inline thread_local bool urgentGuestThread=false;
+inline thread_local std::atomic<int32_t>* guestThreadPriorityPtr=nullptr;
+inline bool isUrgentMachineCaller(){
+    return urgentGuestThread||(guestThreadPriorityPtr&&guestThreadPriorityPtr->load(std::memory_order_relaxed)>0);
+}
 inline void setMachineSpin(unsigned microseconds){machineSpinLimit.store(microseconds,std::memory_order_relaxed);}
 
 // FIFO and recursive per thread, with the std::recursive_mutex interface. Fair on
@@ -32,10 +37,11 @@ inline void setMachineSpin(unsigned microseconds){machineSpinLimit.store(microse
 // guest audio thread filled its ring too late ("the sound loops").
 class MachineMutex {
     enum : uint32_t {queued,granted,sleeping};
-    struct Waiter {std::atomic<uint32_t> state{queued};std::thread::id thread;Waiter* next=nullptr;};
+    struct Waiter {std::atomic<uint32_t> state{queued};std::thread::id thread;Waiter* next=nullptr;bool urgent=false;};
     std::mutex m_;
     Waiter *first_=nullptr,*last_=nullptr;
     std::atomic<unsigned> waiting_{0};
+    std::atomic<unsigned> urgentWaiting_{0};
     std::thread::id owner_{};
     unsigned depth_=0;
     static void pause(){
@@ -76,8 +82,10 @@ public:
             if(owner_==me){++depth_;return;}
             if(!depth_){owner_=me;depth_=1;++turns;acquired=std::chrono::steady_clock::now();return;}
             waiter.thread=me;
+            waiter.urgent=isUrgentMachineCaller();
             (last_?last_->next:first_)=&waiter;last_=&waiter;
             waiting_.fetch_add(1,std::memory_order_relaxed);
+            if(waiter.urgent)urgentWaiting_.fetch_add(1,std::memory_order_relaxed);
         }
         waitTurn(waiter);
         ++turns;acquired=std::chrono::steady_clock::now();
@@ -90,6 +98,7 @@ public:
         owner_=me;depth_=1;++turns;acquired=std::chrono::steady_clock::now();return true;
     }
     bool hasWaiters()const{return waiting_.load(std::memory_order_relaxed)!=0;}
+    bool hasUrgentWaiters()const{return urgentWaiting_.load(std::memory_order_relaxed)!=0;}
     void unlock(){
         std::atomic<uint32_t>* state;uint32_t before;
         {
@@ -99,6 +108,7 @@ public:
             if(!next){owner_={};return;}
             first_=next->next;if(!first_)last_=nullptr;
             waiting_.fetch_sub(1,std::memory_order_relaxed);
+            if(next->urgent)urgentWaiting_.fetch_sub(1,std::memory_order_relaxed);
             owner_=next->thread;depth_=1;  // passed straight to the longest waiter
             state=&next->state;before=state->exchange(granted,std::memory_order_acq_rel);
         }

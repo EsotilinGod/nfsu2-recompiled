@@ -10,6 +10,10 @@ void setD3D9Compatibility(bool cpuTextures,unsigned backBuffers);
 bool d3d9RequestsSurface();
 void acknowledgeD3D9Surface(bool available);
 uint32_t createGuestD3D9(uint32_t sdk);
-bool tryDispatchGuestD3D9Fast(uint32_t token,const uint32_t* args,uint32_t* argumentCount,uint32_t* result);
+constexpr uint64_t kD3D9FastHandled=1ull<<63;
+inline constexpr uint64_t packD3D9Fast(uint32_t result,uint32_t argCount){
+    return kD3D9FastHandled|(uint64_t(argCount*4u)<<32)|uint64_t(result);
+}
+uint64_t tryDispatchGuestD3D9Fast(uint32_t token,const uint32_t* args);
 uint32_t dispatchGuestD3D9Slow(uint32_t token,const uint32_t* args,uint32_t* argumentCount);
 uint32_t dispatchGuestD3D9(uint32_t token,const uint32_t* args,uint32_t* argumentCount);
