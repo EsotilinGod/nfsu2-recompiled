@@ -262,7 +262,7 @@ void checkGuestProgress() {
     if(now>bootDeadline)throw GuestStop("CRT bring-up time budget reached at "+hex(g_cur_func));
     std::chrono::microseconds slice;
     if (renderThread) {
-        slice = machine.hasUrgentWaiters() ? std::chrono::microseconds(4000) : std::chrono::microseconds(12000);
+        slice = machine.hasUrgentWaiters() ? std::chrono::microseconds(9000) : std::chrono::microseconds(15000);
     } else if (isUrgentMachineCaller()) {
         slice = std::chrono::microseconds(1500);
     } else {
